@@ -1,0 +1,45 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <AssemblyName>ECHWorkers Client</AssemblyName>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <AssemblyTitle>ECHWorkers 客户端</AssemblyTitle>
+    <Product>ECHWorkers 客户端</Product>
+    <Description>需要搭配CF Workers/Pages服务使用</Description>
+    <Version>1.0.0.0</Version>
+    <FileVersion>1.0.0.0</FileVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 发布配置 -->
+    <!-- PublishSingleFile: true = 生成单文件, false = 生成多文件 -->
+    <!-- SelfContained: true = 自包含(免安装), false = 依赖运行时 -->
+    <!-- <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained> -->
+    <DebugType>None</DebugType>
+    <NoWarn>$(NoWarn);NU1900</NoWarn>  <!-- 禁用NuGet漏洞检查警告 -->
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="app.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Update="Properties\Resources.Designer.cs">
+      <DesignTime>True</DesignTime>
+      <AutoGen>True</AutoGen>
+      <DependentUpon>Resources.resx</DependentUpon>
+    </Compile>
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Update="Properties\Resources.resx">
+      <Generator>ResXFileCodeGenerator</Generator>
+      <LastGenOutput>Resources.Designer.cs</LastGenOutput>
+    </EmbeddedResource>
+  </ItemGroup>
+
+</Project>
