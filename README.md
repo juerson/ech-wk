@@ -15,7 +15,7 @@
 
 - .NET 10.0 SDK，低版本没有尝试过
 - Visual Studio 2022 或更高版本，开发时使用Visual Studio 2026
-- Windows 操作系统，必须支持PowerShell命令
+- Windows 操作系统
 
 ## 如何打开项目
 
