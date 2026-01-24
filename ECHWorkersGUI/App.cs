@@ -311,6 +311,7 @@ namespace ECHWorkersGUI
             var startMenuItem = new ToolStripMenuItem("启动服务");
             startMenuItem.Enabled = buttonStart.Enabled;
             startMenuItem.Click += (_, __) =>
+            startMenuItem.Click += (_, __) =>
             {
                 if (buttonStart.Enabled)
                     ButtonStart_Click(this, EventArgs.Empty);
@@ -1231,7 +1232,7 @@ namespace ECHWorkersGUI
         {
             try
             {
-                string appName = "DemoApp"; // 这里设置的，无效
+                string appName = "EchWorkersClient"; // 注册表上显示
                 string appPath = Application.ExecutablePath;
 
                 using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
