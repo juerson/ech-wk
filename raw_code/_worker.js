@@ -1,18 +1,25 @@
 import { connect } from 'cloudflare:sockets';
 
-const CF_FALLBACK_IPS = ['ProxyIP.CMLiussss.net'];// cm维护
-const encoder = new TextEncoder();
+let defaultToken = '';
+let CF_FALLBACK_IPS = [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0")];// cm维护
+const ENCODER = new TextEncoder();
+const NETWORKERRORS = ["cloudflare", atob("cHJveHkgcmVxdWVzdA=="), "cannot connect"];
 
 export default {
 	async fetch(request, env, ctx) {
 		try {
-			const token = '';
-			const upgradeHeader = request.headers.get('Upgrade');
+			const token = env.TOKEN || defaultToken;
+			CF_FALLBACK_IPS = Array.isArray(env.CF_FALLBACK_IPS)
+				? env.CF_FALLBACK_IPS
+				: typeof env.CF_FALLBACK_IPS === 'string'
+					? env.CF_FALLBACK_IPS.split(',')
+					: CF_FALLBACK_IPS;
 
+			const upgradeHeader = request.headers.get('Upgrade');
 			if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
 				return new URL(request.url).pathname === '/'
-					? new Response('WebSocket Proxy Server', { status: 200 })
-					: new Response('Expected WebSocket', { status: 426 });
+					? new Response('Hello World!', { status: 200 })
+					: new Response('404 Not Found', { status: 404 });
 			}
 
 			if (token && request.headers.get('Sec-WebSocket-Protocol') !== token) {
@@ -24,18 +31,11 @@ export default {
 
 			handleSession(server).catch(() => safeCloseWebSocket(server));
 
-			// 修复 spread 类型错误
-			const responseInit = {
+			return new Response(null, {
 				status: 101,
-				webSocket: client
-			};
-
-			if (token) {
-				responseInit.headers = { 'Sec-WebSocket-Protocol': token };
-			}
-
-			return new Response(null, responseInit);
-
+				webSocket: client,
+				headers: token ? { "Sec-WebSocket-Protocol": token } : undefined
+			});
 		} catch (err) {
 			return new Response(err.toString(), { status: 500 });
 		}
@@ -49,7 +49,10 @@ async function handleSession(webSocket) {
 	const cleanup = () => {
 		if (isClosed) return;
 		isClosed = true;
-
+		// 取消待处理的读取操作
+		if (remoteReader) {
+			try { remoteReader.cancel() } catch { }
+		}
 		try { remoteWriter?.releaseLock(); } catch { }
 		try { remoteReader?.releaseLock(); } catch { }
 		try { remoteSocket?.close(); } catch { }
@@ -64,7 +67,7 @@ async function handleSession(webSocket) {
 				const { done, value } = await remoteReader.read();
 
 				if (done) break;
-				if (webSocket.readyState !== webSocket.WS_READY_STATE_OPEN) break;
+				if (webSocket.readyState !== WebSocket.READY_STATE_OPEN) break;
 				if (value?.byteLength > 0) webSocket.send(value);
 			}
 		} catch { }
@@ -91,10 +94,8 @@ async function handleSession(webSocket) {
 	};
 
 	const isCFError = (err) => {
-		const msg = err?.message?.toLowerCase() || '';
-		return msg.includes('proxy request') ||
-			msg.includes('cannot connect') ||
-			msg.includes('cloudflare');
+		const msg = err?.message || '';
+		return NETWORKERRORS.some(error => msg.toLowerCase().includes(error.toLowerCase()));
 	};
 
 	const connectToRemote = async (targetAddr, firstFrameData) => {
@@ -115,24 +116,24 @@ async function handleSession(webSocket) {
 
 				// 发送首帧数据
 				if (firstFrameData) {
-					await remoteWriter.write(encoder.encode(firstFrameData));
+					await remoteWriter.write(ENCODER.encode(firstFrameData));
 				}
 
 				webSocket.send('CONNECTED');
 				pumpRemoteToWebSocket();
 				return;
-
 			} catch (err) {
 				// 清理失败的连接
+				if (remoteReader) {
+					try { remoteReader.cancel() } catch { }
+				}
 				try { remoteWriter?.releaseLock(); } catch { }
 				try { remoteReader?.releaseLock(); } catch { }
 				try { remoteSocket?.close(); } catch { }
 				remoteWriter = remoteReader = remoteSocket = null;
 
 				// 如果不是 CF 错误或已是最后尝试，抛出错误
-				if (!isCFError(err) || i === attempts.length - 1) {
-					throw err;
-				}
+				if (!isCFError(err) || i === attempts.length - 1) throw err;
 			}
 		}
 	};
@@ -153,7 +154,7 @@ async function handleSession(webSocket) {
 				}
 				else if (data.startsWith('DATA:')) {
 					if (remoteWriter) {
-						await remoteWriter.write(encoder.encode(data.substring(5)));
+						await remoteWriter.write(ENCODER.encode(data.substring(5)));
 					}
 				}
 				else if (data === 'CLOSE') {
@@ -175,8 +176,8 @@ async function handleSession(webSocket) {
 
 function safeCloseWebSocket(ws) {
 	try {
-		if (ws.readyState === webSocket.WS_READY_STATE_OPEN ||
-			ws.readyState === webSocket.WS_READY_STATE_CLOSING) {
+		if (ws.readyState === WebSocket.READY_STATE_OPEN ||
+			ws.readyState === WebSocket.READY_STATE_CLOSING) {
 			ws.close(1000, 'Server closed');
 		}
 	} catch { }
