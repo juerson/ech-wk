@@ -1,0 +1,50 @@
+# ech-wk 分流规则(首次运行自动生成,可自行修改)
+# clash 风格,与 ssp-client-go 的 rules.yaml 兼容;format 仅支持 text(payload 文本),不支持 mrs
+# 动作: PROXY / DIRECT / REJECT(REJECT 即拦截,可用于广告过滤)
+# no-resolve: IP 规则只匹配"目标本身就是 IP"的连接,不为判定发起 DNS 解析
+# 内置: 私有网段与本地域名始终 DIRECT,无需在此声明
+
+rule-providers:
+  reject:
+    type: http
+    behavior: domain
+    format: text
+    url: "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/reject.txt"
+    path: ./ruleset/reject.txt
+    interval: 86400
+  private:
+    type: http
+    behavior: domain
+    format: text
+    url: "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/private.txt"
+    path: ./ruleset/private.txt
+    interval: 86400
+  direct:
+    type: http
+    behavior: domain
+    format: text
+    url: "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/direct.txt"
+    path: ./ruleset/direct.txt
+    interval: 86400
+  cncidr:
+    type: http
+    behavior: ipcidr
+    format: text
+    url: "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/cncidr.txt"
+    path: ./ruleset/cncidr.txt
+    interval: 86400
+  gfw:
+    type: http
+    behavior: domain
+    format: text
+    url: "https://raw.githubusercontent.com/Loyalsoldier/clash-rules/release/gfw.txt"
+    path: ./ruleset/gfw.txt
+    interval: 86400
+
+rules:
+  - RULE-SET,reject,REJECT
+  - RULE-SET,private,DIRECT,no-resolve
+  - RULE-SET,direct,DIRECT
+  - RULE-SET,cncidr,DIRECT,no-resolve
+  - RULE-SET,gfw,PROXY
+  - FINAL,PROXY
