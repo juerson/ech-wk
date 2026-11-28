@@ -299,6 +299,15 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        // 单实例保护: 重复启动时唤起已有实例的主窗口并聚焦,本次进程自动退出
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            log::info!("Second launch detected, focusing existing main window");
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
