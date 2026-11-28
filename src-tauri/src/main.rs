@@ -332,7 +332,62 @@ async fn get_system_proxy_status(_state: State<'_, AppState>) -> Result<bool, St
     }
 }
 
+/// 初始化文件日志(%APPDATA%\ECHWorkersClient\client.log)，便于诊断托盘菜单、启动等问题
+#[allow(dead_code)]
+fn init_file_logger() {
+    use std::io::Write;
+
+    let log_path = dirs::config_dir()
+        .map(|d| d.join("ECHWorkersClient").join("client.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("client.log"));
+
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    // 简单控制大小: 超过 5MB 时重新开始
+    if let Ok(meta) = std::fs::metadata(&log_path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let _ = std::fs::remove_file(&log_path);
+        }
+    }
+
+    match std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "===== {} 启动 =====", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                .target(env_logger::Target::Pipe(Box::new(file)))
+                .format_timestamp_secs()
+                .init();
+            log::info!("File logger initialized: {:?}", log_path);
+        }
+        Err(e) => {
+            eprintln!("Failed to open log file {:?}: {}", log_path, e);
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                .format_timestamp_secs()
+                .try_init()
+                .ok();
+        }
+    }
+}
+
+/// 随机寻找一个未占用的 4 位端口,返回 "127.0.0.1:端口"(新增配置时自动分配监听地址)
+#[tauri::command]
+async fn get_free_listen_addr() -> Result<String, String> {
+    for _ in 0..50 {
+        // 4 位端口范围 1000-9999,随机尝试并验证未被占用
+        let port: u16 = 1000 + rand::random::<u16>() % 9000;
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return Ok(format!("127.0.0.1:{}", port));
+        }
+    }
+    Err("未找到空闲的 4 位端口,请手动指定监听地址".to_string())
+}
+
 fn main() {
+    // init_file_logger();
+
     // Initialize configuration
     let config = Config::load().unwrap_or_else(|e| {
         log::error!("Failed to load config: {}, using defaults", e);
@@ -351,6 +406,15 @@ fn main() {
     log::info!("Initializing Tauri application");
 
     tauri::Builder::default()
+        // 单实例保护: 重复启动时唤起已有实例的主窗口并聚焦,本次进程自动退出
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            log::info!("Second launch detected, focusing existing main window");
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             start_proxy,
@@ -369,7 +433,8 @@ fn main() {
             set_autostart,
             get_proxy_output,
             get_last_state,
-            clear_proxy_output
+            clear_proxy_output,
+            get_free_listen_addr
         ])
         .setup(|app| {
             log::info!("Setting up tray");
