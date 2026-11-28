@@ -2,12 +2,12 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "ech-worker",
 	"main": "_worker.js",
-	"compatibility_date": "2025-11-09",
+	"compatibility_date": "2026-11-24",
 	"observability": {
 		"enabled": false
 	},
 	"vars": {
 		"TOKEN": "c32a1902-227b-45c2-a3e5-5bcbfc30349c",
-		// "FALLBACK_IPS": "bpb.yousef.isegaro.com,ProxyIP.CMLiussss.net,43.132.244.52:21415"
+		"FALLBACK_IPS": "bpb.yousef.isegaro.com,ProxyIP.CMLiussss.net,172.71.218.190,43.132.244.52:21415"
 	}
 }

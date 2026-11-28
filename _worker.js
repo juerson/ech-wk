@@ -142,8 +142,9 @@ class Message {
 function safeCloseWebSocket(ws) {
 	try {
 		if (!ws) return;
-		const state = ws.readyState;
-		if (typeof state === "number" && state !== WS_STATE.CLOSED) {
+		// 新兼容日期下收到 Close 帧后运行时会自动回包并把 readyState 置为 CLOSED，
+		// 这里只在真正 OPEN 时主动关闭，避免在 CLOSED/CLOSING 状态下调用 close() 抛错。
+		if (ws.readyState === WS_STATE.OPEN) {
 			try { ws.close(1000, "normal"); } catch (_) { /* ignore */ }
 		}
 	} catch (_) { /* ignore */ }
@@ -437,6 +438,8 @@ export default {
 		}
 		const [clientWs, serverWs] = Object.values(new WebSocketPair());
 		try {
+			// 显式指定二进制帧以 ArrayBuffer 投递（新兼容日期默认是 Blob）
+			serverWs.binaryType = "arraybuffer";
 			serverWs.accept();
 		} catch (e) {
 			globalPool.release();

@@ -5,6 +5,17 @@ let CF_FALLBACK_IPS = [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0")];// cm维护
 const ENCODER = new TextEncoder();
 const NETWORKERRORS = ["cloudflare", atob("cHJveHkgcmVxdWVzdA=="), "cannot connect"];
 
+// 新兼容日期（>=2026-03-17）下 WebSocket 二进制帧默认以 Blob 投递，
+// 这里统一转成 Uint8Array，同时兼容旧运行时的 ArrayBuffer/TypedArray。
+const WS_OPEN = 1; // WebSocket.OPEN
+
+async function toUint8Array(data) {
+	if (data instanceof ArrayBuffer) return new Uint8Array(data);
+	if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	if (typeof Blob !== 'undefined' && data instanceof Blob) return new Uint8Array(await data.arrayBuffer());
+	return null;
+}
+
 export default {
 	async fetch(request, env, ctx) {
 		try {
@@ -27,6 +38,8 @@ export default {
 			}
 
 			const [client, server] = Object.values(new WebSocketPair());
+			// 显式指定二进制帧以 ArrayBuffer 投递（新兼容日期默认是 Blob）
+			server.binaryType = 'arraybuffer';
 			server.accept();
 
 			handleSession(server).catch(() => safeCloseWebSocket(server));
@@ -67,7 +80,7 @@ async function handleSession(webSocket) {
 				const { done, value } = await remoteReader.read();
 
 				if (done) break;
-				if (webSocket.readyState !== WebSocket.READY_STATE_OPEN) break;
+				if (webSocket.readyState !== WS_OPEN) break;
 				if (value?.byteLength > 0) webSocket.send(value);
 			}
 		} catch { }
@@ -161,8 +174,11 @@ async function handleSession(webSocket) {
 					cleanup();
 				}
 			}
-			else if (data instanceof ArrayBuffer && remoteWriter) {
-				await remoteWriter.write(new Uint8Array(data));
+			else {
+				const bytes = await toUint8Array(data);
+				if (bytes && remoteWriter) {
+					await remoteWriter.write(bytes);
+				}
 			}
 		} catch (err) {
 			try { webSocket.send('ERROR:' + err.message); } catch { }
@@ -176,8 +192,9 @@ async function handleSession(webSocket) {
 
 function safeCloseWebSocket(ws) {
 	try {
-		if (ws.readyState === WebSocket.READY_STATE_OPEN ||
-			ws.readyState === WebSocket.READY_STATE_CLOSING) {
+		// 新兼容日期下收到 Close 帧后运行时会自动回包并把 readyState 置为 CLOSED，
+		// 这里只在真正 OPEN 时主动关闭，避免在 CLOSED/CLOSING 状态下调用 close() 抛错。
+		if (ws && ws.readyState === WS_OPEN) {
 			ws.close(1000, 'Server closed');
 		}
 	} catch { }
