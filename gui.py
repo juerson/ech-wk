@@ -1,20 +1,37 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-ECH Workers 客户端 - 跨平台版本 (Python + PyQt5)
-支持 Windows 和 macOS
+#!/usr/bin/env python3.11
+r"""
+ECH-Workers 客户端 - Python 版 (PyQt5)
+
+界面与交互对齐 Rust/Tauri 版(client-gui-rust/src/index.html + style.css):
+  - 服务器管理(新增/保存/重命名/删除配置)
+  - 代理参数配置(服务器地址/身份令牌/优选地址/开启ECH/ECH域名/DOH地址/监听地址/路由分流)
+  - 控制栏(系统代理/开机启动开关 + 启动/停止代理按钮)
+  - 运行日志
+
+配置文件与 Rust/Go 版共用同一份: %APPDATA%\ECHWorkersClient\config.json
+外部依赖: ech-workers.exe 与本程序同目录
 
 https://github.com/byJoey/ech-wk
-该代码基于2025年12月19日的更新代码(v1.4)，修改界面布局而来！
 """
 
-import sys
 import json
 import os
+import random
+import socket
 import subprocess
+import sys
 import threading
-import ipaddress
 from pathlib import Path
+
+# PyInstaller 打包后 __file__ 指向 _internal 临时目录，需改用 exe 所在目录
+IS_FROZEN = getattr(sys, "frozen", False)
+if IS_FROZEN:
+    BASE_DIR = Path(sys.executable).resolve().parent
+    # 帮助文本里的程序名跟随实际 exe 文件名（重命名 exe 后自动变化）
+    PROG_NAME = Path(sys.executable).name
+else:
+    BASE_DIR = Path(__file__).resolve().parent
+    PROG_NAME = f"python {Path(sys.argv[0]).name}"
 
 # Windows 特殊处理
 if sys.platform == "win32":
@@ -22,155 +39,169 @@ if sys.platform == "win32":
     try:
         from ctypes import windll
 
-        # 获取控制台窗口句柄并隐藏
         hwnd = windll.kernel32.GetConsoleWindow()
         if hwnd:
             windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE = 0
-    except:
+    except:  # noqa: E722, S110
         pass
 
     # 高 DPI 支持 - 必须在导入 PyQt5 之前设置
     # 使用 PROCESS_PER_MONITOR_DPI_AWARE_V2 (Windows 10 1703+)
-    # 这支持每个监视器 DPI 感知，并启用子窗口 DPI 缩放
     try:
-        from ctypes import windll, ctypes
+        from ctypes import windll
 
-        # 尝试使用最新的 DPI 感知 API (Windows 10 1703+)
         try:
-            # PROCESS_PER_MONITOR_DPI_AWARE_V2 = 2
-            # 这个值支持每个监视器 DPI 感知和子窗口 DPI 缩放
             windll.shcore.SetProcessDpiAwareness(2)
         except (AttributeError, OSError):
-            # 如果 shcore 不可用，尝试旧版 API
             try:
-                # PROCESS_PER_MONITOR_DPI_AWARE = 2 (旧版)
-                windll.shcore.SetProcessDpiAwareness(2)
-            except:
-                # 如果都失败，使用最基础的 DPI 感知
-                try:
-                    windll.user32.SetProcessDPIAware()
-                except:
-                    pass
-    except:
+                windll.user32.SetProcessDPIAware()
+            except:  # noqa: E722, S110
+                pass
+    except:  # noqa: E722, S110
         pass
 
 # 检查 PyQt5
 try:
-    from PyQt5.QtWidgets import (
-        QApplication,
-        QMainWindow,
-        QWidget,
-        QVBoxLayout,
-        QHBoxLayout,
-        QGridLayout,
-        QLabel,
-        QLineEdit,
-        QPushButton,
-        QComboBox,
-        QTextEdit,
-        QCheckBox,
-        QGroupBox,
-        QMessageBox,
-        QInputDialog,
-        QStyledItemDelegate,
-        QSystemTrayIcon,
-        QMenu,
-        QAction,
-    )
-    from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent
+    from PyQt5.QtCore import QEvent, QPointF, Qt, QThread, QTimer, pyqtSignal
     from PyQt5.QtGui import (
-        QIcon,
-        QTextCursor,
-        QPixmap,
-        QPainter,
         QColor,
         QFont,
-        QTextBlockFormat,
+        QIcon,
+        QPainter,
+        QPixmap,
+        QPolygonF,
+    )
+    from PyQt5.QtNetwork import QLocalServer, QLocalSocket
+    from PyQt5.QtWidgets import (
+        QAbstractButton,
+        QAction,
+        QApplication,
+        QComboBox,
+        QFrame,
+        QGridLayout,
+        QHBoxLayout,
+        QInputDialog,
+        QLabel,
+        QLineEdit,
+        QMainWindow,
+        QMenu,
+        QMessageBox,
+        QPushButton,
+        QSystemTrayIcon,
+        QTextEdit,
+        QVBoxLayout,
+        QWidget,
     )
 
-    HAS_PYQT = True
+    # 修复: 安装路径含中文/非 ASCII 字符时(如本项目目录 "ws协议-ECHWorker"),
+    # Qt 5.15.2 wheel 的 QLibraryInfo 会把插件目录解析成乱码路径("ws??"),
+    # 导致 QApplication 启动报错:
+    #   Could not find the Qt platform plugin "windows" in ""
+    # 显式设置插件搜索路径环境变量即可绕过(环境变量按宽字符读取,不受影响)。
+    if getattr(sys, "frozen", False) is False:
+        try:
+            import PyQt5 as _pyqt5_pkg
 
-    # 注册 QTextCursor 类型以避免信号槽错误
-    try:
-        from PyQt5.QtCore import qRegisterMetaType
-
-        qRegisterMetaType("QTextCursor")
-    except (ImportError, AttributeError):
-        # qRegisterMetaType 在某些 PyQt5 版本中可能不可用，忽略
-        pass
+            _qt_plugins = os.path.join(
+                os.path.dirname(os.path.abspath(_pyqt5_pkg.__file__)), "Qt5", "plugins"
+            )
+            if os.path.isdir(_qt_plugins):
+                os.environ.setdefault("QT_PLUGIN_PATH", _qt_plugins)
+                os.environ.setdefault("QT_QPA_PLATFORM_PLUGIN_PATH", _qt_plugins)
+        except ImportError:
+            pass
 
     # 高 DPI 支持 - 必须在创建 QApplication 之前设置
-    # PyQt5 5.6+ 支持高 DPI 缩放
     if hasattr(Qt, "AA_EnableHighDpiScaling"):
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     if hasattr(Qt, "AA_UseHighDpiPixmaps"):
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
-    # 设置环境变量以优化高 DPI 显示（Windows）
     if sys.platform == "win32":
-        try:
-            # 启用高 DPI 缩放
-            os.environ["QT_ENABLE_HIGHDPI_SCALING"] = "1"
-            # 设置缩放因子舍入策略（避免模糊）
-            os.environ["QT_SCALE_FACTOR_ROUNDING_POLICY"] = "Round"
-            # 禁用自动缩放因子（让系统处理）
-            # os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '0'
-        except:
-            pass
+        os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+        os.environ.setdefault("QT_SCALE_FACTOR_ROUNDING_POLICY", "Round")
+
 except ImportError:
-    HAS_PYQT = False
     print("错误: 未安装 PyQt5")
     print("安装命令: pip3 install PyQt5")
     sys.exit(1)
 
-APP_VERSION = "1.4.1"
-APP_TITLE = f"ECH Workers 客户端 v{APP_VERSION}"
+APP_VERSION = "1.5.0"
+APP_TITLE = "ECH-Workers Client"
 
-# 中国IP列表文件名（离线版本，放在程序目录）
-CHINA_IP_LIST_FILE = "chn_ip.txt"
+# 分流规则文件名(新版 ech-wk 核心 -rule-config 使用, 位于 ech-workers.exe 同目录)
+RULE_CONFIG_FILE = "rules.yaml"
 
 
 def get_app_dir():
     """获取程序所在目录（支持打包后的可执行文件）"""
     if getattr(sys, "frozen", False):
-        # PyInstaller 打包后的可执行文件
         return Path(sys.executable).parent.absolute()
-    else:
-        # 开发模式或直接运行 Python 脚本
-        return Path(__file__).parent.absolute()
+    return Path(__file__).parent.absolute()
 
 
-# 复用原有的 ConfigManager, ProcessManager, AutoStartManager
-# 从原文件导入这些类（简化版本）
+def normalize_doh_url(url):
+    """DoH 地址规范化: 没有 http:// 或 https:// 前缀时自动补 https://(与 Rust 版一致)"""
+    trimmed = url.strip()
+    if not trimmed:
+        return trimmed
+    lower = trimmed.lower()
+    if lower.startswith(("http://", "https://")):
+        return trimmed
+    return "https://" + trimmed
+
+
+def get_free_listen_addr(used_ports=None):
+    """随机分配未占用的 4 位监听端口(1000-9999)
+
+    每次新增配置随机取一个当前系统可绑定的端口, 并避开 used_ports 中
+    已被其他配置使用的端口, 保证各新增配置端口互不相同。
+    """
+    if used_ports is None:
+        used_ports = set()
+    for _ in range(200):
+        port = random.randint(1000, 9999)
+        if port in used_ports:
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", port))
+                return "127.0.0.1:%d" % port  # noqa: UP031
+        except OSError:
+            continue
+    return ""
+
+
 class ConfigManager:
-    """配置管理器"""
+    """配置管理器
+
+    配置文件格式与 Rust/Go 版 GUI 完全兼容:
+    { servers: [...], current_server_id, last_state: { was_running, system_proxy_enabled, auto_start_checked, preferred_mode } }
+    Server 字段: id/name/server/listen/token/ip/dns/ech/routing_mode/use_ech
+    use_ech 为 None 时表示旧配置无此字段, 默认启用 ECH(与 Go 版 omitempty 行为一致)
+    """
 
     def __init__(self):
-        # 跨平台配置文件路径
         if sys.platform == "win32":
-            # Windows: %APPDATA%\ECHWorkersClient
             self.config_dir = (
                 Path(os.getenv("APPDATA", Path.home())) / "ECHWorkersClient"
             )
+        elif sys.platform == "darwin":
+            self.config_dir = (
+                Path.home() / "Library" / "Application Support" / "ECHWorkersClient"
+            )
         else:
-            # macOS/Linux: ~/Library/Application Support/ECHWorkersClient 或 ~/.config/ECHWorkersClient
-            if sys.platform == "darwin":
-                self.config_dir = (
-                    Path.home() / "Library" / "Application Support" / "ECHWorkersClient"
-                )
-            else:
-                self.config_dir = Path.home() / ".config" / "ECHWorkersClient"
+            self.config_dir = Path.home() / ".config" / "ECHWorkersClient"
 
         self.config_file = self.config_dir / "config.json"
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.servers = []
-        self.current_server_id = None
-        # 保存上一次运行状态（在程序退出前会保存当前状态）
-        # 用于在下次启动时恢复“是否运行”、“系统代理是否启用”以及“开机启动复选框”的状态
+        self.current_server_id = ""
         self.last_state = {
             "was_running": False,
             "system_proxy_enabled": False,
             "auto_start_checked": False,
+            "preferred_mode": 0,
         }
 
     def load_config(self):
@@ -180,28 +211,25 @@ class ConfigManager:
                 with open(self.config_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     self.servers = data.get("servers", [])
-                    self.current_server_id = data.get("current_server_id")
-                    # 读取上次运行状态（如果存在）
+                    self.current_server_id = data.get("current_server_id") or ""
                     self.last_state = data.get(
                         "last_state",
                         {
                             "was_running": False,
                             "system_proxy_enabled": False,
                             "auto_start_checked": False,
+                            "preferred_mode": 0,
                         },
                     )
-            except Exception as e:
+                    if "preferred_mode" not in self.last_state:
+                        self.last_state["preferred_mode"] = 0
+            except Exception as e:  # noqa: BLE001
                 print(f"加载配置失败: {e}")
                 self.servers = []
-                self.current_server_id = None
-                self.last_state = {
-                    "was_running": False,
-                    "system_proxy_enabled": False,
-                    "auto_start_checked": False,
-                }
+                self.current_server_id = ""
 
         if not self.servers:
-            self.add_default_server()
+            self.ensure_default_server()
 
     def save_config(self):
         """保存配置"""
@@ -209,102 +237,185 @@ class ConfigManager:
             data = {
                 "servers": self.servers,
                 "current_server_id": self.current_server_id,
-                # 保存上次运行状态，便于下次启动恢复
-                "last_state": getattr(
-                    self,
-                    "last_state",
-                    {
-                        "was_running": False,
-                        "system_proxy_enabled": False,
-                        "auto_start_checked": False,
-                    },
-                ),
+                "last_state": self.last_state,
             }
             with open(self.config_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             print(f"保存配置失败: {e}")
 
-    def add_default_server(self):
-        """添加默认服务器"""
-        import uuid
+    @staticmethod
+    def generate_server_id():
+        """生成服务器 ID(与 Rust 版 server_{随机hex} 格式一致)"""
+        return f"server_{random.getrandbits(32):x}"
 
+    def ensure_default_server(self):
+        """确保至少有一个服务器配置(与 Rust 版 ensure_default_server 一致)"""
+        if self.servers:
+            return
         default_server = {
-            "id": str(uuid.uuid4()),
+            "id": self.generate_server_id(),
             "name": "默认服务器",
-            "server": "example.com:443",
+            "server": "example.workers.dev:443",
             "listen": "127.0.0.1:30000",
             "token": "",
-            "ip": "saas.sin.fan",
+            "ip": "",
             "dns": "dns.alidns.com/dns-query",
             "ech": "cloudflare-ech.com",
-            "routing_mode": "bypass_cn",  # 默认跳过中国大陆
+            "routing_mode": "global",
+            # use_ech 不写入(None → 默认启用, 与旧配置/Go 版行为一致)
         }
         self.servers.append(default_server)
         self.current_server_id = default_server["id"]
-        self.save_config()
 
     def get_current_server(self):
         """获取当前服务器配置"""
         if self.current_server_id:
             for server in self.servers:
-                if server["id"] == self.current_server_id:
+                if server.get("id") == self.current_server_id:
                     return server
         return self.servers[0] if self.servers else None
 
-    def update_server(self, server_data):
-        """更新服务器配置"""
+    def set_current_server(self, server_id):
+        """设置当前服务器"""
+        self.current_server_id = server_id
+
+    def upsert_server(self, server_data):
+        """更新或添加服务器"""
         for i, server in enumerate(self.servers):
-            if server["id"] == server_data["id"]:
+            if server.get("id") == server_data.get("id"):
                 self.servers[i] = server_data
-                break
-
-    def add_server(self, server_data):
-        """添加服务器"""
-        import uuid
-
-        if "id" not in server_data:
-            server_data["id"] = str(uuid.uuid4())
+                return
         self.servers.append(server_data)
-        self.current_server_id = server_data["id"]
 
     def delete_server(self, server_id):
         """删除服务器"""
-        self.servers = [s for s in self.servers if s["id"] != server_id]
+        self.servers = [s for s in self.servers if s.get("id") != server_id]
         if self.current_server_id == server_id:
-            self.current_server_id = self.servers[0]["id"] if self.servers else None
+            self.current_server_id = self.servers[0]["id"] if self.servers else ""
+
+
+class ToggleSwitch(QAbstractButton):
+    """滑块开关控件(模拟 Rust 版 CSS .switch/.slider 样式)"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCheckable(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(30, 16)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+
+        # 轨道: 未选中 #ccc / 选中 #667eea
+        track = QColor("#667eea") if self.isChecked() else QColor("#cccccc")
+        painter.setBrush(track)
+        radius = self.height() / 2
+        painter.drawRoundedRect(0, 0, self.width(), self.height(), radius, radius)
+
+        # 圆形滑块
+        knob = self.height() - 4  # 直径 12(30x16 尺寸下)
+        x = 2 if not self.isChecked() else self.width() - knob - 2
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(int(x), 2, knob, knob)
+        painter.end()
 
 
 class ProcessThread(QThread):
-    """进程线程"""
+    """ech-workers.exe 外部进程管理线程
+
+    启动前清理残留进程(与 Rust 版 cleanup_existing_processes 一致);
+    命令行参数与 Rust 版 external_proxy.rs 一致:
+      -f 服务端地址(必需) / -l 监听 / -token / -ip / -dns(自动补 https://) /
+      -ech / -routing / -use-ech=true|false(等号形式, 拆开会失效)
+    """
 
     log_output = pyqtSignal(str)
     process_finished = pyqtSignal()
+
+    EXE_NAME = "ech-workers.exe" if sys.platform == "win32" else "ech-workers"
 
     def __init__(self, config):
         super().__init__()
         self.config = config
         self.process = None
         self.is_running = False
+        self._manual_stop = False
 
-    def run(self):
-        """运行进程"""
-        exe_path = self._find_executable()
-        if not exe_path:
-            app_dir = get_app_dir()
-            self.log_output.emit("错误: 找不到 ech-workers 可执行文件!\n")
-            self.log_output.emit(f"请确保 ech-workers 可执行文件在以下位置之一:\n")
-            self.log_output.emit(f"  - {app_dir}/ech-workers\n")
-            self.log_output.emit(f"  - {app_dir}/ech-workers.exe\n")
-            self.log_output.emit(f"  - {Path.cwd()}/ech-workers\n")
-            self.log_output.emit(f"  - 或者在系统 PATH 中\n")
-            self.log_output.emit(
-                f"\n注意: ech-workers 必须是编译后的可执行文件，不是源文件。\n"
-            )
-            self.process_finished.emit()
+    # ---------- 进程检查/清理(Windows 用 tasklist/taskkill, 与 Rust 版一致) ----------
+
+    @staticmethod
+    def external_running():
+        """检查系统中是否有 ech-workers.exe 进程在运行(含本程序未托管的外部进程)"""
+        if sys.platform == "win32":
+            try:
+                result = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq ech-workers.exe", "/FO", "CSV"],
+                    check=False,
+                    capture_output=True,
+                    creationflags=0x08000000,  # CREATE_NO_WINDOW
+                )
+                return "ech-workers.exe" in result.stdout.decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                return False
+        else:
+            try:
+                result = subprocess.run(["ps", "aux"], check=False, capture_output=True)
+                return "ech-workers" in result.stdout.decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001
+                return False
+
+    @staticmethod
+    def cleanup_existing_processes():
+        """清理系统中残留的 ech-workers.exe 进程(多次尝试, 与 Rust 版一致)"""
+        if sys.platform != "win32":
             return
+        import time
 
+        for attempt in range(1, 4):
+            try:
+                result = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq ech-workers.exe", "/FO", "CSV"],
+                    check=False,
+                    capture_output=True,
+                    creationflags=0x08000000,
+                )
+                if "ech-workers.exe" not in result.stdout.decode("utf-8", "replace"):
+                    break
+
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "ech-workers.exe", "/T"],
+                    check=False,
+                    capture_output=True,
+                    creationflags=0x08000000,
+                )
+                time.sleep(1.0)
+            except Exception:  # noqa: BLE001
+                break
+
+    def _find_executable(self):
+        """查找 ech-workers 可执行文件(优先程序同目录)"""
+        exe_ext = ".exe" if sys.platform == "win32" else ""
+        candidates = [
+            get_app_dir() / f"ech-workers{exe_ext}",
+            Path.cwd() / f"ech-workers{exe_ext}",
+        ]
+        for path in candidates:
+            if path.exists():
+                return str(path)
+
+        import shutil
+
+        found = shutil.which("ech-workers")
+        return found
+
+    def _build_command(self, exe_path):
+        """构建 ech-workers.exe 命令行(与 Rust 版 external_proxy.rs 参数一致)"""
         cmd = [exe_path]
+
+        # 必需参数: 服务端地址
         if self.config.get("server"):
             cmd.extend(["-f", self.config["server"]])
         if self.config.get("listen"):
@@ -313,811 +424,1200 @@ class ProcessThread(QThread):
             cmd.extend(["-token", self.config["token"]])
         if self.config.get("ip"):
             cmd.extend(["-ip", self.config["ip"]])
-        if self.config.get("dns") and self.config["dns"] != "dns.alidns.com/dns-query":
-            cmd.extend(["-dns", self.config["dns"]])
-        if self.config.get("ech") and self.config["ech"] != "cloudflare-ech.com":
+        if self.config.get("dns"):
+            cmd.extend(["-dns", normalize_doh_url(self.config["dns"])])
+        if self.config.get("ech"):
             cmd.extend(["-ech", self.config["ech"]])
-        # 添加分流模式参数
-        routing_mode = self.config.get("routing_mode", "bypass_cn")
-        if routing_mode:
-            cmd.extend(["-routing", routing_mode])
+        if self.config.get("routing_mode"):
+            cmd.extend(["-routing", self.config["routing_mode"]])
+        # ECH 开关: Go flag 包的 bool 标志必须写成等号形式,
+        # 拆成 "-use-ech" "false" 两个参数时 false 会被当成位置参数丢弃, ECH 恒为开启
+        cmd.append(
+            "-use-ech=%s" % ("true" if self.config.get("use_ech", True) else "false")
+        )
+        return cmd
+
+    def run(self):
+        """启动并监控子进程"""
+        exe_path = self._find_executable()
+        if not exe_path:
+            self.log_output.emit("[系统] 错误: 找不到 ech-workers 可执行文件!")
+            self.log_output.emit("[系统] 请确保 ech-workers 与本程序位于同一目录:")
+            self.log_output.emit(f"  - {get_app_dir() / self.EXE_NAME}")
+            self.process_finished.emit()
+            return
+
+        # 启动前清理残留进程, 再确认无外部进程在运行
+        self.cleanup_existing_processes()
+        if self.external_running():
+            self.log_output.emit(
+                "[系统] 检测到外部 ech-workers.exe 进程正在运行, 请先停止后再启动"
+            )
+            self.process_finished.emit()
+            return
+
+        cmd = self._build_command(exe_path)
+
+        # 启动参数摘要(token 脱敏, 与 Rust 版日志风格一致)
+        self.log_output.emit(
+            "[系统] 启动 ech-workers: server={} listen={} ip={} dns={} ech={} routing={} use_ech={} token={}".format(
+                self.config.get("server", ""),
+                self.config.get("listen", ""),
+                self.config.get("ip", ""),
+                self.config.get("dns", ""),
+                self.config.get("ech", ""),
+                self.config.get("routing_mode", ""),
+                "true" if self.config.get("use_ech", True) else "false",
+                "[REDACTED]" if self.config.get("token") else "(空)",
+            )
+        )
+
+        popen_kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": 1,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
 
         try:
-            # Windows 上需要指定 UTF-8 编码，因为 Go 程序输出 UTF-8
-            # 同时隐藏子进程的控制台窗口
-            popen_kwargs = {
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "bufsize": 1,
-            }
-
-            # Windows: 使用 CREATE_NO_WINDOW 隐藏控制台
-            if sys.platform == "win32":
-                CREATE_NO_WINDOW = 0x08000000
-                popen_kwargs["creationflags"] = CREATE_NO_WINDOW
-
             self.process = subprocess.Popen(cmd, **popen_kwargs)
-            self.is_running = True
-
-            # 使用 UTF-8 解码，忽略无法解码的字符
-            while self.is_running:
-                line = self.process.stdout.readline()
-                if not line:
-                    break
-                try:
-                    # 尝试 UTF-8 解码
-                    decoded_line = line.decode("utf-8", errors="replace")
-                except:
-                    # 如果失败，尝试系统默认编码
-                    try:
-                        decoded_line = line.decode(errors="replace")
-                    except:
-                        decoded_line = str(line)
-                if decoded_line:
-                    self.log_output.emit(decoded_line)
-
-            self.process.wait()
-            self.is_running = False
+        except Exception as e:  # noqa: BLE001
+            self.log_output.emit(f"[系统] 错误: 启动失败 - {e}")
             self.process_finished.emit()
-        except Exception as e:
-            self.log_output.emit(f"错误: 启动失败 - {str(e)}\n")
-            self.process_finished.emit()
+            return
+
+        self.is_running = True
+
+        # stderr 独立线程读取(Go 的 log 默认输出到 stderr), 不加前缀, 与 Rust 版一致
+        stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
+        stderr_thread.start()
+
+        # stdout: 加 [STDOUT] 前缀, 与 Rust 版一致
+        while self.is_running:
+            line = self.process.stdout.readline()
+            if not line:
+                break
+            decoded = line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if decoded:
+                self.log_output.emit("[STDOUT] " + decoded)
+
+        self.process.wait()
+        self.is_running = False
+        stderr_thread.join(timeout=2)
+        self.process_finished.emit()
+
+    def _read_stderr(self):
+        try:
+            for line in iter(self.process.stderr.readline, b""):
+                decoded = line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if decoded:
+                    self.log_output.emit(decoded)
+        except Exception:  # noqa: BLE001, S110
+            pass
 
     def stop(self):
-        """停止进程"""
+        """停止进程(terminate → kill)"""
+        self._manual_stop = True
         self.is_running = False
         if self.process:
             try:
                 self.process.terminate()
-                self.process.wait(timeout=3)
-            except:
-                self.process.kill()
-
-    def _find_executable(self):
-        """查找可执行文件（跨平台）"""
-        # 程序所在目录（支持双击运行）
-        app_dir = get_app_dir()
-        # 当前工作目录
-        current_dir = Path.cwd()
-
-        # Windows 和 Unix 的可执行文件扩展名
-        exe_ext = ".exe" if sys.platform == "win32" else ""
-
-        # 可能的可执行文件路径（按优先级）
-        possible_paths = [
-            app_dir / f"ech-workers{exe_ext}",
-            current_dir / f"ech-workers{exe_ext}",
-            # Windows 特定路径
-            app_dir / "ech-workers.exe" if sys.platform == "win32" else None,
-            current_dir / "ech-workers.exe" if sys.platform == "win32" else None,
-            # Unix 路径（无扩展名）
-            app_dir / "ech-workers" if sys.platform != "win32" else None,
-            current_dir / "ech-workers" if sys.platform != "win32" else None,
-        ]
-
-        # 过滤掉 None 值
-        possible_paths = [p for p in possible_paths if p is not None]
-
-        for path in possible_paths:
-            if path.exists():
-                # Windows: 检查文件是否存在即可（.exe 文件）
-                # Unix: 检查文件权限
-                if sys.platform == "win32":
-                    # Windows 上，.exe 文件可以直接运行
-                    if path.suffix.lower() == ".exe":
-                        return str(path)
-                    # 或者检查文件是否可执行
-                    try:
-                        with open(path, "rb") as f:
-                            header = f.read(2)
-                            # PE 文件头
-                            if header == b"MZ":
-                                return str(path)
-                    except:
-                        pass
-                else:
-                    # Unix/Linux/macOS: 检查执行权限
-                    if os.access(path, os.X_OK):
-                        return str(path)
-                    # 或者检查是否是二进制文件
-                    try:
-                        with open(path, "rb") as f:
-                            header = f.read(4)
-                            # ELF 或 Mach-O
-                            if (
-                                header.startswith(b"\x7fELF")
-                                or header.startswith(b"\xfe\xed\xfa")
-                                or header.startswith(b"#!")
-                            ):
-                                # 尝试添加执行权限
-                                try:
-                                    os.chmod(path, 0o755)
-                                except:
-                                    pass
-                                return str(path)
-                    except:
-                        pass
-
-        # 尝试从 PATH 中查找
-        import shutil
-
-        exe = shutil.which("ech-workers")
-        if exe:
-            return exe
-
-        # 如果都找不到，返回 None
-        return None
+                try:
+                    self.process.wait(timeout=3)
+                except Exception:  # noqa: BLE001
+                    self.process.kill()
+            except Exception:  # noqa: BLE001, S110
+                pass
 
 
 class MainWindow(QMainWindow):
-    """主窗口"""
+    """主窗口(布局对齐 Rust 版 index.html + style.css)"""
+
+    # 路由分流下拉选项(与 Rust 版一致; 新核心中 bypass_cn 等价 rule)
+    ROUTING_OPTIONS = [  # noqa: RUF012
+        ("global", "全局模式"),
+        ("bypass_cn", "规则模式"),
+        ("none", "直连模式"),
+    ]
 
     def __init__(self):
         super().__init__()
         self.config_manager = ConfigManager()
         self.config_manager.load_config()
         self.process_thread = None
-        self.is_autostart = "-autostart" in sys.argv
-        self.china_ip_ranges = None  # 缓存中国IP列表
-        self.tray_icon = None  # 系统托盘图标
-        self.real_server_address = ""  # 存储真实的服务器地址
-        self._apply_window_theme(self)
-
-        self.init_ui()
-        self.init_server_combo()  # 初始化下拉框
-        self.load_server_config()
-        self.init_tray_icon()  # 初始化系统托盘
-
-        # 异步加载中国IP列表（静默模式：失败时不显示错误）
-        self.load_china_ip_list_async(silent=True)
-
-        # 恢复上次退出时的运行状态（是否在运行、系统代理是否启用）
-        self.restore_last_state()
-
-        if self.is_autostart:
-            self.hide()
-            QApplication.processEvents()
-            self.auto_start()
-
-    def init_ui(self):
-        """初始化界面"""
-        self.setWindowTitle(APP_TITLE)
-
-        # Windows DPI 适配：根据系统 DPI 调整窗口大小
-        # PyQt5 的 AA_EnableHighDpiScaling 会自动处理缩放
-        # 我们设置逻辑像素大小，系统会自动转换为物理像素
-        base_width = 620
-        base_height = 520
-
-        # 获取可用屏幕区域（排除任务栏）
-        try:
-            # 方法1: 使用 QApplication.desktop() (PyQt5 推荐方式)
-            try:
-                desktop = QApplication.desktop()
-                available_geometry = desktop.availableGeometry()
-                screen_width = available_geometry.width()
-                screen_height = available_geometry.height()
-                screen_x = available_geometry.x()
-                screen_y = available_geometry.y()
-            except:
-                # 方法2: 使用 QScreen (如果 desktop() 不可用)
-                try:
-                    screen = QApplication.primaryScreen()
-                    available_geometry = screen.availableGeometry()
-                    screen_width = available_geometry.width()
-                    screen_height = available_geometry.height()
-                    screen_x = available_geometry.x()
-                    screen_y = available_geometry.y()
-                except:
-                    # 如果都失败，使用默认值
-                    screen_width = 1920
-                    screen_height = 1080
-                    screen_x = 0
-                    screen_y = 0
-
-            # 确保窗口大小不超过可用区域
-            if base_width > screen_width:
-                base_width = screen_width - 40  # 留出边距
-            if base_height > screen_height:
-                base_height = screen_height - 40  # 留出边距，确保不遮挡任务栏
-
-            # 计算居中位置
-            x = screen_x + (screen_width - base_width) // 2
-            y = screen_y + (screen_height - base_height) // 2
-
-            # 确保窗口不会超出屏幕边界
-            if x < screen_x:
-                x = screen_x + 20
-            if y < screen_y:
-                y = screen_y + 20
-
-            self.setGeometry(x, y, base_width, base_height)
-        except:
-            # 如果获取屏幕信息失败，使用默认位置
-            self.setGeometry(100, 100, base_width, base_height)
-
-        # 设置窗口图标（黑客帝国风格）
-        self.setWindowIcon(self._create_matrix_icon())
-
-        # 应用现代化样式
-        self.setStyleSheet(self._get_modern_style())
-
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        layout = QVBoxLayout(central_widget)
-        layout.setSpacing(2)
-        layout.setContentsMargins(10, 2, 10, 2)
-
-        # 服务器管理
-        server_group = QGroupBox("服务器管理")
-        server_layout = QHBoxLayout()
-        server_layout.setSpacing(5)
-        server_layout.setContentsMargins(10, 10, 10, 10)
-        server_label = QLabel("选择服务器")
-        server_label.setMinimumWidth(70)
-        server_label.setStyleSheet("font-weight: normal;")
-        server_layout.addWidget(server_label)
-        self.server_combo = QComboBox()
-        self._apply_combo_style(self.server_combo)
-        self.server_combo.currentIndexChanged.connect(self.on_server_changed)
-        server_layout.addWidget(self.server_combo, 1)
-
-        # 按钮组
-        btn_new = QPushButton("新增")
-        btn_new.clicked.connect(self.add_server)
-        btn_save = QPushButton("保存")
-        btn_save.clicked.connect(self.save_server)
-        btn_rename = QPushButton("重命名")
-        btn_rename.clicked.connect(self.rename_server)
-        btn_delete = QPushButton("删除")
-        btn_delete.clicked.connect(self.delete_server)
-
-        server_layout.addWidget(btn_new)
-        server_layout.addWidget(btn_save)
-        server_layout.addWidget(btn_rename)
-        server_layout.addWidget(btn_delete)
-        server_layout.addStretch()
-        server_group.setLayout(server_layout)
-        layout.addWidget(server_group)
-
-        # 配置参数 (合并为一个组以节省空间)
-        config_group = QGroupBox("配置参数")
-        config_layout = QGridLayout()
-        config_layout.setSpacing(5)
-        config_layout.setContentsMargins(10, 10, 10, 10)
-
-        # 第一行: 服务地址 (占整行)
-        self.server_edit = QLineEdit()
-        self.server_edit.setPlaceholderText("your-worker.workers.dev:443")
-        config_layout.addWidget(
-            self.create_label_edit("服务地址(*)", self.server_edit), 0, 0, 1, 2
-        )
-
-        # 左侧列控件
-        self.token_edit = QLineEdit()
-        self.token_edit.setPlaceholderText("可选")
-        self.token_edit.setEchoMode(QLineEdit.Password)
-
-        self.ip_edit = QLineEdit()
-        self.ip_edit.setPlaceholderText("saas.sin.fan")
-        self.ip_edit.setEchoMode(QLineEdit.Password)
-
-        self.ech_edit = QLineEdit()
-        self.ech_edit.setPlaceholderText("cloudflare-ech.com")
-        # 让 ECH 输入框稍微短一点 (通过水平策略)
-        size_policy = self.ech_edit.sizePolicy()
-        size_policy.setHorizontalStretch(0)
-        self.ech_edit.setSizePolicy(size_policy)
-
-        # 右侧列控件
-        self.listen_edit = QLineEdit()
-        self.listen_edit.setPlaceholderText("127.0.0.1:30000")
-
-        self.routing_combo = QComboBox()
-        self._apply_combo_style(self.routing_combo)
-        self.routing_combo.addItem("全局代理", "global")
-        self.routing_combo.addItem("🇨🇳 绕过大陆", "bypass_cn")
-        self.routing_combo.addItem("不改变代理", "none")
-        self.routing_combo.currentIndexChanged.connect(self.on_routing_changed)
-
-        self.dns_edit = QLineEdit()
-        self.dns_edit.setPlaceholderText("dns.alidns.com/dns-query")
-
-        config_layout.addWidget(
-            self.create_label_edit("身份令牌", self.token_edit), 1, 0
-        )
-        config_layout.addWidget(
-            self.create_label_edit("优选地址(*)", self.ip_edit), 1, 1
-        )
-
-        # Row 2: ECH域名 | DOH服务
-        config_layout.addWidget(self.create_label_edit("ECH域名", self.ech_edit), 2, 0)
-        config_layout.addWidget(self.create_label_edit("DOH服务", self.dns_edit), 2, 1)
-
-        # Row 3: 监听地址 | 代理模式
-        config_layout.addWidget(
-            self.create_label_edit("监听地址", self.listen_edit), 3, 0
-        )
-        config_layout.addWidget(
-            self.create_label_edit("代理模式", self.routing_combo), 3, 1
-        )
-
-        config_group.setLayout(config_layout)
-        layout.addWidget(config_group)
-
-        # 控制按钮
-        control_group = QGroupBox("控制设置")
-        control_layout = QHBoxLayout()
-        control_layout.setSpacing(10)
-        control_layout.setContentsMargins(10, 10, 10, 10)
-
-        # Left: 选项开关 (垂直布局)
-        left_layout = QVBoxLayout()
-        left_layout.setSpacing(0)
-
-        self.proxy_check = QCheckBox("系统代理")
-        self.proxy_check.stateChanged.connect(self.on_proxy_changed)
-
-        self.auto_start_check = QCheckBox("开机启动")
-        self.auto_start_check.stateChanged.connect(self.on_auto_start_changed)
-
-        left_layout.addWidget(self.proxy_check)
-        left_layout.addWidget(self.auto_start_check)
-
-        # Right: 操作按钮 (水平布局)
-        right_layout = QHBoxLayout()
-        right_layout.setSpacing(10)
-
-        self.start_btn = QPushButton("启动代理")
-        self.start_btn.clicked.connect(self.start_process)
-        self.stop_btn = QPushButton("停止")
-        self.stop_btn.clicked.connect(self.stop_process)
-        self.stop_btn.setEnabled(False)
-
-        btn_clear = QPushButton("清空日志")
-        btn_clear.clicked.connect(self.clear_log)
-
-        right_layout.addWidget(self.start_btn)
-        right_layout.addWidget(self.stop_btn)
-
-        # Add to main layout
-        control_layout.addLayout(left_layout)
-        control_layout.addLayout(right_layout)
-        control_layout.addStretch()  # 中间弹簧，将清空日志按钮推到最右侧
-        control_layout.addWidget(btn_clear)
-
-        control_group.setLayout(control_layout)
-        layout.addWidget(control_group)
-
-        # 系统代理状态
-        self.system_proxy_enabled = False
-
-        # 日志
-        log_group = QGroupBox("运行日志")
-        log_layout = QVBoxLayout()
-        self.log_text = QTextEdit()
-        self.log_text.setReadOnly(True)
-        self.log_text.document().setDocumentMargin(0)
-        # 使用等宽字体，更适合日志显示
-        from PyQt5.QtGui import QFont
-
-        font = QFont(
-            (
-                "Consolas"
-                if sys.platform == "win32"
-                else "Monaco" if sys.platform == "darwin" else "DejaVu Sans Mono"
-            ),
-            9,
-        )
-        self.log_text.setFont(font)
-        log_layout.setContentsMargins(2, 5, 2, 2)
-        log_layout.addWidget(self.log_text)
-        log_group.setLayout(log_layout)
-        layout.addWidget(log_group)
-
-        # 底部说明文字
-        footer_label = QLabel(
-            "注意: 该客户端需搭配对应的 ech-wk 服务端脚本和 ech-workers 二进制命令行程序使用。"
-        )
-        footer_label.setStyleSheet(
-            "color: #cdd6f4; font-size: 12px; margin-top: 5px; margin-bottom: 7px;"
-        )
-        footer_label.setAlignment(Qt.AlignCenter)
-        layout.addWidget(footer_label)
-
-        # 延迟安装事件过滤器，确保所有控件已初始化
-        self.server_edit.installEventFilter(self)
-        self.token_edit.installEventFilter(self)
-        self.ip_edit.installEventFilter(self)
-
-    def _create_matrix_icon(self):
-        """创建黑客帝国风格图标"""
-        # 创建不同尺寸的图标
-        sizes = [16, 32, 48, 64, 128, 256]
-        icon = QIcon()
-
-        for size in sizes:
-            pixmap = QPixmap(size, size)
-            pixmap.fill(QColor(0, 0, 0))  # 黑色背景
-
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.Antialiasing)
-
-            # 绘制绿色边框
-            painter.setPen(QColor(0, 255, 65))  # 矩阵绿
-            painter.setBrush(Qt.NoBrush)
-            painter.drawRect(2, 2, size - 4, size - 4)
-
-            # 绘制内部装饰（矩阵代码风格）
-            if size >= 32:
-                # 绘制一些绿色线条和点，模拟矩阵代码
-                painter.setPen(QColor(0, 255, 65))
-
-                # 绘制对角线
-                if size >= 48:
-                    painter.drawLine(4, 4, size - 4, size - 4)
-                    painter.drawLine(size - 4, 4, 4, size - 4)
-
-                # 绘制中心点
-                center = size // 2
-                painter.setBrush(QColor(0, 255, 65))
-                painter.drawEllipse(center - 2, center - 2, 4, 4)
-
-                # 绘制一些装饰线条
-                if size >= 64:
-                    # 绘制四个角的装饰
-                    corner_size = size // 4
-                    painter.setPen(QColor(0, 200, 50))  # 稍暗的绿色
-                    # 左上角
-                    painter.drawLine(4, 4, corner_size, 4)
-                    painter.drawLine(4, 4, 4, corner_size)
-                    # 右上角
-                    painter.drawLine(size - 4, 4, size - corner_size, 4)
-                    painter.drawLine(size - 4, 4, size - 4, corner_size)
-                    # 左下角
-                    painter.drawLine(4, size - 4, corner_size, size - 4)
-                    painter.drawLine(4, size - 4, 4, size - corner_size)
-                    # 右下角
-                    painter.drawLine(size - 4, size - 4, size - corner_size, size - 4)
-                    painter.drawLine(size - 4, size - 4, size - 4, size - corner_size)
-
-            painter.end()
-            icon.addPixmap(pixmap)
-
-        return icon
-
-    def _get_modern_style(self):
-        """获取现代深色主题样式表 (Catppuccin Mocha 风格)"""
-        # 调色板
-        # 背景: #1e1e2e
-        # 表面: #313244
-        # 边框: #45475a
-        # 文字: #cdd6f4
-        # 强调: #89b4fa (蓝色)
-        # 成功: #a6e3a1 (绿色)
-        # 警告: #f38ba8 (红色)
-
-        return """
-        /* 全局样式 */
-        QWidget {
-            background-color: #1e1e2e;
-            color: #cdd6f4;
-            font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
-            font-size: 12px;
-        }
-
-        /* 主窗口和对话框 */
-        QMainWindow, QDialog {
-            background-color: #313244;
-        }
-
-        /* 分组框 */
-        QGroupBox {
-            font-weight: 600;
-            border: 1px solid #45475a;
-            border-radius: 6px;
-            margin-top: 10px;
-            padding-top: 8px;
-            background-color: #262838; /* 稍亮的背景 */
-        }
-
-        QGroupBox::title {
-            subcontrol-origin: margin;
-            subcontrol-position: top left;
-            left: 10px;
-            padding: 0 4px;
-            background-color: #262838;
-            color: #89b4fa;
-            border-top-left-radius: 3px;
-            border-top-right-radius: 3px;
-        }
-
-        /* 标签 */
-        QLabel {
-            color: #cdd6f4;
-            background-color: transparent;
-        }
-
-        /* 输入框 */
-        QLineEdit {
-            border: 1px solid #45475a;
-            border-radius: 6px;
-            padding: 4px 8px;
-            background-color: #313244;
-            color: #cdd6f4;
-            selection-background-color: #89b4fa;
-            selection-color: #1e1e2e;
-        }
-
-        QLineEdit:focus {
-            border: 1px solid #89b4fa;
-            background-color: #383a4e;
-        }
-
-        QLineEdit:disabled {
-            background-color: #2a2b3c;
-            color: #6c7086;
-            border: 1px solid #313244;
-        }
-
-
-        /* 下拉框 */
-        QComboBox {
-            border: 1px solid #45475a;
-            border-radius: 6px;
-            padding: 4px 10px;
-            background-color: #262838;
-            color: #cdd6f4;
-        }
-
-        QComboBox:hover {
-            border: 1px solid #6c7086;
-        }
-
-        QComboBox:focus {
-            border: 1px solid #89b4fa;
-            background-color: #262838;
-        }
-
-        QComboBox:disabled {
-            background-color: #2a2b3c;
-            color: #6c7086;
-            border: 1px solid #313244;
-        }
-
-        QComboBox::drop-down {
-            border: none;
-            width: 30px;
-            border-top-right-radius: 6px;
-            border-bottom-right-radius: 6px;
-        }
-
-        QComboBox QAbstractItemView {
-            border: 1px solid #45475a;
-            border-radius: 6px;
-            background-color: #262838;
-            color: #cdd6f4;
-            selection-background-color: #89b4fa;
-            selection-color: #1e1e2e;
-            padding: 4px 10px;
-            outline: none;
-        }
-
-        QComboBox::item {
-            background-color: #262838;
-            color: #cdd6f4;
-            padding: 4px 10px;
-        }
-
-        QComboBox::item:selected {
-            background-color: #89b4fa;
-            color: #1e1e2e;
-        }
-
-        /* 按钮 */
-        QPushButton {
-            background-color: #313244;
-            color: #cdd6f4;
-            border: 1px solid #45475a;
-            border-radius: 6px;
-            padding: 5px 12px;
-            font-weight: 500;
-            min-width: 65px;
-        }
-
-        QPushButton[text="新增"], QPushButton[text="保存"], QPushButton[text="重命名"], QPushButton[text="删除"] {
-            padding: 4px 10px;
-            min-width: 65px;
-            font-size: 13px;
-            font-weight: 500;
-        }
-
-        QPushButton:hover {
-            background-color: #45475a;
-            border: 1px solid #585b70;
-        }
-
-        QPushButton:pressed {
-            background-color: #89b4fa;
-            color: #1e1e2e;
-            border: 1px solid #89b4fa;
-        }
-
-        QPushButton:disabled {
-            background-color: #2a2b3c;
-            color: #585b70;
-            border: 1px solid #313244;
-        }
-
-        /* 主操作按钮 (如保存、新增) */
-        QPushButton[text="新增"], QPushButton[text="保存"] {
-            background-color: #89b4fa;
-            color: #1e1e2e;
-            border: 1px solid #89b4fa;
-        }
-        
-        QPushButton[text="新增"]:hover, QPushButton[text="保存"]:hover {
-            background-color: #b4befe;
-            border: 1px solid #b4befe;
-        }
-
-        /* 危险操作按钮 (停止) */
-        QPushButton[text="停止"] {
-            background-color: #313244;
-            color: #f38ba8;
-            border: 1px solid #f38ba8;
-        }
-
-        QPushButton[text="停止"]:hover {
-            background-color: #f38ba8;
-            color: #1e1e2e;
-        }
-        
-        QPushButton[text="停止"]:disabled {
-             background-color: #2a2b3c;
-             color: #585b70;
-             border: 1px solid #313244;
-        }
-
-        /* 启动按钮 */
-        QPushButton[text="启动代理"] {
-            background-color: #a6e3a1;
-            color: #1e1e2e;
-            border: 1px solid #a6e3a1;
-            font-size: 12px;
-        }
-
-        QPushButton[text="启动代理"]:hover {
-            background-color: #94e2d5;
-            border: 1px solid #94e2d5;
-        }
-
-        QPushButton[text="启动代理"]:disabled {
-            background-color: #2a2b3c;
-            color: #585b70;
-            border: 1px solid #313244;
-        }
-
-        /* 复选框 */
-        QCheckBox {
-            color: #cdd6f4;
-            spacing: 8px;
-            padding: 1px 0;
-            background-color: transparent; /* 确保自身背景透明 */
-        }
-
-        /* QCheckBox::indicator 样式已移除，使用原生风格 */
-
-        /* 文本编辑框 (日志) */
-        QTextEdit {
-            border: 1px solid #45475a;
-            border-radius: 6px;
-            padding: 4px;
-            background-color: #181825;
-            color: #cdd6f4;
-            selection-background-color: #89b4fa;
-            selection-color: #1e1e2e;
-        }
-
-        /* 菜单 (系统托盘) */
-        QMenu {
-            background-color: #313244;
-            border: 1px solid #45475a;
-            border-radius: 4px;
-            padding: 0px;
-        }
-
-        QMenu::item {
-            background-color: transparent;
-            padding: 6px 20px;
-            color: #cdd6f4;
-            border: none;
-        }
-
-        QMenu::item:selected {
-            background-color: rgba(255, 255, 255, 0.1); /* 鼠标悬浮时半透明 */
-            color: #89b4fa;
-        }
-
-        QMenu::item:disabled {
-            color: #6c7086;
-        }
-
-        QMenu::separator {
-            height: 1px;
-            background-color: #45475a;
-            margin: 5px 0;
-        }
-        """
-
-    def _apply_combo_style(self, combo):
-        combo.setItemDelegate(QStyledItemDelegate(combo))
-        """强制应用下拉框弹出层样式"""
-        # 设置下拉框视图的样式
-        view = combo.view()
-        if view:
-            view.setStyleSheet(
-                """
-                QAbstractItemView {
-                    background-color: #262838;
-                    color: #cdd6f4;
-                    font-size: 12px;
-                    outline: none;
-                    border-radius: 5px;
-                    padding: 0px;
-                    border: 1px solid #45475a;
-                }
-                QAbstractItemView::item {
-                    background-color: transparent;
-                    color: #cdd6f4;
-                    padding: 0px 10px;
-                    border: none;
-                    border-radius: 2px;
-                }
-                QAbstractItemView::item:selected {
-                    background-color: rgba(137, 180, 250, 0.2);
-                    color: #89b4fa;
-                }
-                QAbstractItemView::item:hover {
-                    background-color: rgba(255, 255, 255, 0.06);
-                }
-            """
+        self.is_running = False  # UI 展示的运行状态
+        self.tray_icon = None
+        self._sys_toggling = False  # 系统代理切换进行中标志(防止轮询抢改开关状态)
+        self._quitting = False
+
+        self._init_ui()
+        self._refresh_server_combo()
+        self._load_server_to_form(self.config_manager.get_current_server() or {})
+        self._init_tray_icon()
+        self._init_password_events()
+
+        # 启动时在日志中声明当前使用的配置(掩码字段看不出是哪套配置, 明确告知)
+        _cur = self.config_manager.get_current_server()
+        if _cur:
+            self.append_log(
+                "[系统] 当前配置: {} (服务器 {}, 监听 {}, 路由 {})".format(
+                    _cur.get("name", ""),
+                    _cur.get("server", ""),
+                    _cur.get("listen", ""),
+                    _cur.get("routing_mode", "global"),
+                )
             )
 
-    def init_tray_icon(self):
+        # 系统代理/开机启动开关显示实际系统状态(与 Rust 版 loadSystemSettings 一致)
+        self._sync_toggles_from_system()
+
+        # 启动时检测外部 ech-workers.exe 进程, 在运行则同步 UI(与 Rust 版 pollStartupStatus 一致)
+        QTimer.singleShot(800, self._detect_external_at_startup)
+
+        # 1 秒轮询: 同步运行状态指示灯 + 系统代理开关(与 Rust 版 1s 轮询一致)
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_status)
+        self._poll_timer.start(1000)
+
+    # =====================================================================
+    # 界面构建
+    # =====================================================================
+
+    STYLESHEET = """
+    QMainWindow {
+        background-color: #f4f7f9;
+    }
+    #card {
+        background: #ffffff;
+        border-radius: 10px;
+    }
+    #title {
+        font-size: 15px;
+        font-weight: bold;
+        color: #333333;
+    }
+    #statusText {
+        font-size: 12px;
+        color: #666666;
+    }
+    #statusDot {
+        border-radius: 4px;
+        background: #dc3545;
+    }
+    #statusDotActive {
+        border-radius: 4px;
+        background: #28a745;
+    }
+    QLabel[class="sectionTitle"] {
+        font-size: 13px;
+        font-weight: bold;
+        color: #667eea;
+    }
+    #serverCombo {
+        border: 1px solid #dddddd;
+        border-radius: 4px;
+        padding: 2px 10px;
+        font-size: 12px;
+        background: white;
+    }
+    /* 按钮样式作用域限定在主窗口卡片内:
+       否则 QInputDialog/QMessageBox 等弹窗是主窗口子对象, 会继承
+       "白字+无背景"规则导致弹窗内按钮不可见; 限定后弹窗按钮用系统原生样式, 各状态完好 */
+    #card QPushButton {
+        color: white;
+        border: none;
+        border-radius: 4px;
+        font-size: 12px;
+        font-weight: 500;
+        font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+        padding: 3px 12px;
+    }
+    /* Qt QSS 中 ID 选择器优先级高于类型选择器, hover/pressed/disabled 必须按 ID 逐一覆盖才生效 */
+    #btnAdd, #btnStart  { background: #667eea; }
+    #btnAdd:hover, #btnStart:hover  { background: #5b6fe4; }
+    #btnAdd:pressed, #btnStart:pressed { background: #4e62d6; }
+    #btnSave   { background: #28a745; }
+    #btnSave:hover { background: #23923d; }
+    #btnSave:pressed { background: #1e7e34; }
+    #btnRename { background: #f0a020; }
+    #btnRename:hover { background: #d68f1c; }
+    #btnRename:pressed { background: #c18118; }
+    #btnDelete, #btnStop { background: #dc3545; }
+    #btnDelete:hover, #btnStop:hover { background: #c62f3e; }
+    #btnDelete:pressed, #btnStop:pressed { background: #ad2a38; }
+    #btnStart  { font-weight: 600; }
+    #btnStop   { font-weight: 600; }
+    #card QPushButton:disabled,
+    QPushButton#btnAdd:disabled, QPushButton#btnSave:disabled,
+    QPushButton#btnRename:disabled, QPushButton#btnDelete:disabled,
+    QPushButton#btnStart:disabled, QPushButton#btnStop:disabled {
+        background: #cccccc; color: #f5f5f5;
+    }
+    #card #btnClear {
+        background: transparent;
+        color: #667eea;
+        font-size: 11px;
+        font-weight: normal;
+        padding: 0px;
+    }
+    #card #btnClear:hover { color: #4e62d6; text-decoration: underline; }
+    QLineEdit, QComboBox {
+        border: 1px solid #dddddd;
+        border-radius: 4px;
+        padding: 2px 8px;
+        font-size: 12px;
+        background: white;
+        color: #333333;
+    }
+    QLineEdit:focus, QComboBox:focus { border: 1px solid #667eea; }
+    QLineEdit:disabled, QComboBox:disabled {
+        background: #f0f0f0;
+        color: #999999;
+    }
+    QComboBox::drop-down { border: none; width: 18px; }
+    QComboBox QAbstractItemView {
+        background: white;
+        border: 1px solid #dddddd;
+        selection-background-color: #667eea;
+        selection-color: white;
+        outline: none;
+    }
+    QLabel[class="formLabel"] {
+        font-size: 12px;
+        color: #555555;
+    }
+    #controlBar {
+        background: #f8f9fa;
+        border-radius: 6px;
+    }
+    QLabel[class="switchLabel"] {
+        font-size: 12px;
+        color: #444444;
+    }
+    #switchDivider { color: #dddddd; }
+    #outputHeader {
+        font-size: 13px;
+        font-weight: 600;
+        color: #666666;
+    }
+    #logText {
+        background: #1e1e1e;
+        color: #dcdcdc;
+        border: 1px solid #333333;
+        border-radius: 5px;
+        padding: 6px;
+        font-family: "Consolas", "Courier New", monospace;
+        font-size: 11px;
+    }
+    #toast {
+        border-radius: 4px;
+        padding: 6px 16px;
+        font-size: 11px;
+        font-weight: 500;
+    }
+    """
+
+    def _init_ui(self):
+        """初始化界面(布局对齐 Rust 版 index.html, 紧凑尺寸)"""
+        self.setWindowTitle(APP_TITLE)
+        # 紧凑窗口: 逻辑像素 560x520(高 DPI 下不再占满整屏), 固定大小并居中
+        self.setFixedSize(560, 520)
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.move(
+            screen.x() + (screen.width() - self.width()) // 2,
+            screen.y() + (screen.height() - self.height()) // 2,
+        )
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(0)
+
+        card = QFrame()
+        card.setObjectName("card")
+        outer.addWidget(card)
+
+        root = QVBoxLayout(card)
+        root.setContentsMargins(14, 10, 14, 12)
+        root.setSpacing(8)
+
+        # ---- 头部: 标题 + 状态指示 ----
+        header = QHBoxLayout()
+        title = QLabel(APP_TITLE)
+        title.setObjectName("title")
+        header.addWidget(title)
+        header.addStretch()
+
+        status_box = QHBoxLayout()
+        status_box.setSpacing(6)
+        self.status_dot = QLabel()
+        self.status_dot.setFixedSize(8, 8)
+        self.status_dot.setObjectName("statusDot")
+        self.status_text = QLabel("未连接")
+        self.status_text.setObjectName("statusText")
+        status_box.addWidget(self.status_dot)
+        status_box.addWidget(self.status_text)
+        header.addLayout(status_box)
+        root.addLayout(header)
+
+        header_line = QFrame()
+        header_line.setFrameShape(QFrame.HLine)
+        header_line.setStyleSheet(
+            "color:#eeeeee; background-color:#eeeeee; border:none; max-height:1px;"
+        )
+        root.addWidget(header_line)
+
+        # ---- 服务器管理 ----
+        self._add_section_title(root, "🌐 服务器管理")
+
+        server_row = QHBoxLayout()
+        server_row.setSpacing(8)
+        self.server_combo = QComboBox()
+        self.server_combo.setObjectName("serverCombo")
+        self.server_combo.addItem("选择服务器配置...", "")
+        self.server_combo.currentIndexChanged.connect(self.on_server_changed)
+        server_row.addWidget(self.server_combo, 1)
+
+        self.add_btn = QPushButton("新增")
+        self.add_btn.setObjectName("btnAdd")
+        self.add_btn.setCursor(Qt.PointingHandCursor)
+        self.add_btn.clicked.connect(self.add_server)
+        self.save_btn = QPushButton("保存")
+        self.save_btn.setObjectName("btnSave")
+        self.save_btn.setCursor(Qt.PointingHandCursor)
+        self.save_btn.clicked.connect(self.save_server)
+        self.rename_btn = QPushButton("重命名")
+        self.rename_btn.setObjectName("btnRename")
+        self.rename_btn.setCursor(Qt.PointingHandCursor)
+        self.rename_btn.clicked.connect(self.rename_server)
+        self.delete_btn = QPushButton("删除")
+        self.delete_btn.setObjectName("btnDelete")
+        self.delete_btn.setCursor(Qt.PointingHandCursor)
+        self.delete_btn.clicked.connect(self.delete_server)
+        for btn in (self.add_btn, self.save_btn, self.rename_btn, self.delete_btn):
+            btn.setFixedHeight(26)
+            server_row.addWidget(btn)
+        root.addLayout(server_row)
+
+        # ---- 代理参数配置(两列网格, 与 Rust 版 config-grid 一致) ----
+        self._add_section_title(root, "🔧 代理参数配置")
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(20)
+        grid.setVerticalSpacing(6)
+
+        self.server_edit = QLineEdit()
+        self.server_edit.setPlaceholderText("example.workers.dev:443")
+        self.token_edit = QLineEdit()
+        self.token_edit.setPlaceholderText("Token")
+        self.ip_edit = QLineEdit()
+        self.ip_edit.setPlaceholderText("1.2.3.4")
+        self.ech_toggle = QComboBox()
+        self.ech_toggle.addItems(["启用", "禁用"])
+        self.ech_edit = QLineEdit()
+        self.ech_edit.setText("cloudflare-ech.com")
+        self.dns_edit = QLineEdit()
+        self.dns_edit.setText("https://223.5.5.5/dns-query")
+        self.listen_edit = QLineEdit()
+        self.listen_edit.setText("127.0.0.1:30000")
+        self.routing_combo = QComboBox()
+        for value, text in self.ROUTING_OPTIONS:
+            self.routing_combo.addItem(text, value)
+
+        # 密码样式输入框(焦点时显示明文, 与 Rust 版 password-input 一致)
+        for field in (self.server_edit, self.token_edit, self.ip_edit):
+            field.setEchoMode(QLineEdit.Password)
+
+        rows = [
+            ("服务器地址", self.server_edit, "身份令牌", self.token_edit),
+            ("优选地址", self.ip_edit, "开启 ECH", self.ech_toggle),
+            ("ECH 域名", self.ech_edit, "DOH 地址", self.dns_edit),
+            ("监听地址", self.listen_edit, "路由分流", self.routing_combo),
+        ]
+        for row, (l1, w1, l2, w2) in enumerate(rows):
+            grid.addWidget(self._make_form_label(l1), row, 0)
+            grid.addWidget(w1, row, 1)
+            grid.addWidget(self._make_form_label(l2), row, 2)
+            grid.addWidget(w2, row, 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
+        root.addLayout(grid)
+
+        # ---- 控制栏: 左侧开关 + 右侧启动/停止按钮 ----
+        control_bar = QFrame()
+        control_bar.setObjectName("controlBar")
+        control_layout = QHBoxLayout(control_bar)
+        control_layout.setContentsMargins(14, 8, 14, 8)
+        control_layout.setSpacing(16)
+
+        switches_col = QVBoxLayout()
+        switches_col.setSpacing(6)
+
+        sys_row = QHBoxLayout()
+        sys_label = QLabel("系统代理")
+        sys_label.setProperty("class", "switchLabel")
+        sys_label.setAlignment(Qt.AlignLeft)
+        sys_row.addWidget(sys_label)
+        sys_row.addStretch()
+        self.sysproxy_toggle = ToggleSwitch()
+        self.sysproxy_toggle.toggled.connect(self.on_system_proxy_changed)
+        sys_row.addWidget(self.sysproxy_toggle)
+        switches_col.addLayout(sys_row)
+
+        auto_row = QHBoxLayout()
+        auto_label = QLabel("开机启动")
+        auto_label.setProperty("class", "switchLabel")
+        auto_label.setAlignment(Qt.AlignLeft)
+        auto_row.addWidget(auto_label)
+        auto_row.addStretch()
+        self.autostart_toggle = ToggleSwitch()
+        self.autostart_toggle.toggled.connect(self.on_auto_start_changed)
+        auto_row.addWidget(self.autostart_toggle)
+        switches_col.addLayout(auto_row)
+
+        # 固定最小宽度 120px(与 Rust 版 .switches-col min-width 一致, 标签与开关两端对齐)
+        switches_widget = QWidget()
+        switches_widget.setLayout(switches_col)
+        switches_widget.setMinimumWidth(120)
+        control_layout.addWidget(switches_widget)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.VLine)
+        divider.setObjectName("switchDivider")
+        divider.setStyleSheet(
+            "color:#dddddd; background-color:#dddddd; border:none; max-width:1px;"
+        )
+        control_layout.addWidget(divider)
+
+        self.start_btn = QPushButton("启动")
+        self.start_btn.setObjectName("btnStart")
+        self.start_btn.setCursor(Qt.PointingHandCursor)
+        self.start_btn.setFixedHeight(26)
+        self.start_btn.clicked.connect(self.start_process)
+        self.stop_btn = QPushButton("停止")
+        self.stop_btn.setObjectName("btnStop")
+        self.stop_btn.setCursor(Qt.PointingHandCursor)
+        self.stop_btn.setFixedHeight(26)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_process)
+        control_layout.addWidget(self.start_btn)
+        control_layout.addWidget(self.stop_btn)
+        control_layout.addStretch(1)
+
+        root.addWidget(control_bar)
+
+        # ---- 运行日志 ----
+        output_header = QHBoxLayout()
+        output_title = QLabel("📋 运行日志")
+        output_title.setObjectName("outputHeader")
+        output_header.addWidget(output_title)
+        output_header.addStretch()
+        self.clear_log_btn = QPushButton("清空日志")
+        self.clear_log_btn.setObjectName("btnClear")
+        self.clear_log_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_log_btn.clicked.connect(self.clear_log)
+        output_header.addWidget(self.clear_log_btn)
+        root.addLayout(output_header)
+
+        self.log_text = QTextEdit()
+        self.log_text.setObjectName("logText")
+        self.log_text.setReadOnly(True)
+        self.log_text.document().setMaximumBlockCount(
+            1000
+        )  # 与 Rust 版 1000 行缓冲一致
+        self.log_text.append("等待指令...")
+        root.addWidget(self.log_text, 1)
+
+        self.setStyleSheet(self.STYLESHEET)
+
+        # 按钮宽度紧裹字体: 以字体度量 + 内边距计算最小宽度, 统一高度, 避免被布局挤压截字
+        for btn in (
+            self.add_btn,
+            self.save_btn,
+            self.rename_btn,
+            self.delete_btn,
+            self.start_btn,
+            self.stop_btn,
+        ):
+            text_width = btn.fontMetrics().horizontalAdvance(btn.text())
+            btn.setMinimumWidth(max(btn.sizeHint().width(), text_width + 30))
+
+        # 浮动提示(toast)
+        self.toast_label = QLabel(self)
+        self.toast_label.setObjectName("toast")
+        self.toast_label.setAlignment(Qt.AlignCenter)
+        self.toast_label.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self.toast_label.hide)
+
+    def _add_section_title(self, layout, text):
+        title = QLabel(text)
+        title.setProperty("class", "sectionTitle")
+        layout.addWidget(title)
+
+    def _make_form_label(self, text):
+        label = QLabel(text)
+        label.setProperty("class", "formLabel")
+        label.setFixedWidth(60)  # 紧凑: 标签固定宽度
+        return label
+
+    def _init_password_events(self):
+        """密码输入框: 获得焦点显示明文, 失去焦点重新掩码(与 Rust 版 initPasswordInputs 一致)"""
+        for field in (self.server_edit, self.token_edit, self.ip_edit):
+            field.installEventFilter(self)
+
+    def eventFilter(self, source, event):
+        """焦点事件: password 输入框有内容时聚焦显示明文"""
+        if source in (self.server_edit, self.token_edit, self.ip_edit):
+            if event.type() == QEvent.FocusIn and source.text():
+                source.setEchoMode(QLineEdit.Normal)
+            elif event.type() == QEvent.FocusOut and source.text():
+                source.setEchoMode(QLineEdit.Password)
+        return super().eventFilter(source, event)
+
+    # =====================================================================
+    # Toast 浮动提示(与 Rust 版 showToast 一致)
+    # =====================================================================
+
+    def show_toast(self, msg, is_error=False):
+        self.toast_label.setText(msg)
+        if is_error:
+            self.toast_label.setStyleSheet(
+                "background:#f8d7da; color:#721c24; border-radius:4px; padding:8px 20px; font-size:12px; font-weight:500;"
+            )
+        else:
+            self.toast_label.setStyleSheet(
+                "background:#d4edda; color:#155724; border-radius:4px; padding:8px 20px; font-size:12px; font-weight:500;"
+            )
+        self.toast_label.adjustSize()
+        self.toast_label.move(
+            (self.width() - self.toast_label.width()) // 2,
+            10,
+        )
+        self.toast_label.raise_()
+        self.toast_label.show()
+        self._toast_timer.start(2000)
+
+    # =====================================================================
+    # 服务器管理(与 Rust 版 loadServers/updateServerSelect/onchange 等一致)
+    # =====================================================================
+
+    def _refresh_server_combo(self):
+        """刷新服务器下拉框并选中当前配置"""
+        self.server_combo.blockSignals(True)
+        self.server_combo.clear()
+        self.server_combo.addItem("选择服务器配置...", "")
+        for server in self.config_manager.servers:
+            self.server_combo.addItem(
+                server.get("name", "未命名"), server.get("id", "")
+            )
+        current_id = self.config_manager.current_server_id
+        if current_id:
+            index = self._find_combo_index(current_id)
+            if index > 0:
+                self.server_combo.setCurrentIndex(index)
+        self.server_combo.blockSignals(False)
+
+    def _find_combo_index(self, server_id):
+        for i in range(self.server_combo.count()):
+            if self.server_combo.itemData(i) == server_id:
+                return i
+        return -1
+
+    def _load_server_to_form(self, server):
+        """把服务器配置填入表单(缺省字段使用默认值, 与 Rust 版 loadServerToForm 一致)"""
+        self.server_edit.setText(server.get("server", ""))
+        self.listen_edit.setText(server.get("listen") or "127.0.0.1:30000")
+        self.ip_edit.setText(server.get("ip", ""))
+        self.token_edit.setText(server.get("token", ""))
+        self.dns_edit.setText(server.get("dns") or "dns.alidns.com/dns-query")
+        self.ech_edit.setText(server.get("ech") or "cloudflare-ech.com")
+        # 旧配置无 use_ech 字段(undefined)时默认启用, 与 Rust/Go 版行为一致
+        self.ech_toggle.setCurrentIndex(0 if server.get("use_ech", True) else 1)
+        routing = server.get("routing_mode") or "global"
+        index = self.routing_combo.findData(routing)
+        self.routing_combo.setCurrentIndex(max(index, 0))
+        # 程序化填入后保持掩码状态
+        for field in (self.server_edit, self.token_edit, self.ip_edit):
+            field.setEchoMode(QLineEdit.Password)
+
+    def _form_to_server(self, base=None):
+        """读取表单值为服务器配置字典"""
+        server = dict(base or {})
+        server.update(
+            {
+                "server": self.server_edit.text().strip(),
+                "listen": self.listen_edit.text().strip() or "127.0.0.1:30000",
+                "token": self.token_edit.text().strip(),
+                "ip": self.ip_edit.text().strip(),
+                "dns": self.dns_edit.text().strip() or "dns.alidns.com/dns-query",
+                "ech": self.ech_edit.text().strip() or "cloudflare-ech.com",
+                "routing_mode": self.routing_combo.currentData() or "global",
+                "use_ech": self.ech_toggle.currentIndex() == 0,
+            }
+        )
+        return server
+
+    def _save_form_to_current(self):
+        """把当前表单写回当前服务器配置(与 Rust 版 startBtn 先保存表单一致)"""
+        if not self.config_manager.current_server_id:
+            return None
+        current = self.config_manager.get_current_server()
+        if not current:
+            return None
+        server = self._form_to_server(current)
+        self.config_manager.upsert_server(server)
+        self.config_manager.save_config()
+        return server
+
+    def on_server_changed(self, index):
+        """服务器选择改变: 设为当前配置并加载到表单"""
+        server_id = self.server_combo.itemData(index)
+        if not server_id:  # 占位项 "选择服务器配置..."
+            return
+        self.config_manager.set_current_server(server_id)
+        self.config_manager.save_config()
+        for server in self.config_manager.servers:
+            if server.get("id") == server_id:
+                self._load_server_to_form(server)
+                # 明显的切换反馈: 掩码字段(圆点)看不出变化, 用 toast + 日志说明当前用的是哪套配置
+                self.show_toast("已切换配置: {}".format(server.get("name", "")))
+                self.append_log(
+                    "[系统] 当前配置: {} (服务器 {}, 监听 {}, 优选 {}, 路由 {})".format(
+                        server.get("name", ""),
+                        server.get("server", ""),
+                        server.get("listen", ""),
+                        server.get("ip", "") or "默认",
+                        server.get("routing_mode", "global"),
+                    )
+                )
+                break
+
+    def add_server(self):
+        """新增配置(询问名称 → 随机分配新的可用监听端口 → 用表单值创建)"""
+        name, ok = QInputDialog.getText(self, "新增配置", "配置名称:")
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+
+        # 每次新增随机分配未占用的 4 位监听端口(1000-9999),
+        # 并避开已有配置占用的端口, 保证每个新增配置端口互不相同
+        used_ports = set()
+        for server in self.config_manager.servers:
+            listen = str(server.get("listen") or "")
+            if ":" in listen:
+                try:
+                    used_ports.add(int(listen.rsplit(":", 1)[1]))
+                except ValueError:
+                    pass
+        free_addr = get_free_listen_addr(used_ports)
+        if free_addr:
+            self.listen_edit.setText(free_addr)
+
+        new_server = self._form_to_server()
+        new_server["id"] = ConfigManager.generate_server_id()
+        new_server["name"] = name
+
+        self.config_manager.upsert_server(new_server)
+        self.config_manager.set_current_server(new_server["id"])
+        self.config_manager.save_config()
+        self._refresh_server_combo()
+        index = self._find_combo_index(new_server["id"])
+        if index > 0:
+            self.server_combo.blockSignals(True)
+            self.server_combo.setCurrentIndex(index)
+            self.server_combo.blockSignals(False)
+            self._load_server_to_form(new_server)
+        self.show_toast("已新增, 监听端口 %s" % (new_server.get("listen") or ""))
+        self.append_log(f"[系统] 已新增配置: {name} (监听 {new_server.get('listen')})")
+
+    def save_server(self):
+        """保存配置(与 Rust 版 saveServerBtn 一致)"""
+        if not self.config_manager.current_server_id:
+            self.show_toast("请先选择配置", is_error=True)
+            return
+        current = self.config_manager.get_current_server()
+        if not current:
+            self.show_toast("未找到当前配置", is_error=True)
+            return
+        server = self._form_to_server(current)
+        self.config_manager.upsert_server(server)
+        self.config_manager.save_config()
+        self._refresh_server_combo()
+        self.show_toast("已保存")
+        self.append_log(f'[系统] 配置 "{server.get("name")}" 已保存')
+
+    def rename_server(self):
+        """重命名(与 Rust 版 renameServerBtn 一致: 仅修改 name 字段)"""
+        if not self.config_manager.current_server_id:
+            self.show_toast("请先选择配置", is_error=True)
+            return
+        current = self.config_manager.get_current_server()
+        if not current:
+            self.show_toast("未找到当前配置", is_error=True)
+            return
+        new_name, ok = QInputDialog.getText(
+            self, "重命名", "新的配置名称:", text=current.get("name", "")
+        )
+        if not ok or not new_name.strip():
+            return
+        renamed = dict(current)
+        renamed["name"] = new_name.strip()
+        self.config_manager.upsert_server(renamed)
+        self.config_manager.save_config()
+        self._refresh_server_combo()
+        self.show_toast("已重命名")
+
+    def delete_server(self):
+        """删除配置(与 Rust 版 deleteServerBtn 一致: 确认后删除, 允许删空)"""
+        if not self.config_manager.current_server_id:
+            self.show_toast("请先选择配置", is_error=True)
+            return
+        current = self.config_manager.get_current_server()
+        if not current:
+            return
+        reply = QMessageBox.question(
+            self,
+            "删除配置",
+            "确认删除？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        self.config_manager.delete_server(current["id"])
+        self.config_manager.save_config()
+        self._refresh_server_combo()
+        self._load_server_to_form({})
+        self.show_toast("已删除")
+        self.append_log(f"[系统] 已删除配置: {current.get('name')}")
+
+    def clear_log(self):
+        """清空日志"""
+        self.log_text.clear()
+        self.show_toast("日志已清空")
+
+    # =====================================================================
+    # 启动/停止代理(与 Rust 版 startBtn/stopBtn + lib.rs start_proxy/stop_proxy 一致)
+    # =====================================================================
+
+    def start_process(self):
+        """启动代理"""
+        # 已有托管进程在运行 → 直接同步状态, 不重复启动(托盘/窗口重复触发时保护)
+        if self.process_thread and self.process_thread.is_running:
+            self.update_ui_state(True)
+            return
+
+        server_addr = self.server_edit.text().strip()
+        if not server_addr:
+            self.show_toast("请输入服务器地址", is_error=True)
+            return
+
+        # 先把当前表单写入 config.json: 保证"运行的就是当前显示的配置"
+        self._save_form_to_current()
+
+        # 外部已有 ech-workers.exe 在运行 → 直接同步状态(与 Rust 版 start_proxy 一致)
+        if ProcessThread.external_running():
+            self.config_manager.last_state["was_running"] = True
+            self.config_manager.save_config()
+            self.update_ui_state(True)
+            self.append_log(
+                "[系统] 检测到外部 ech-workers.exe 进程正在运行, 已同步状态"
+            )
+            self.show_toast("检测到外部代理进程正在运行")
+            return
+
+        current = self.config_manager.get_current_server() or {}
+        config = self._form_to_server(current)
+        config["name"] = current.get("name", "")
+
+        self.process_thread = ProcessThread(config)
+        self.process_thread.log_output.connect(self.append_log)
+        self.process_thread.process_finished.connect(self.on_process_finished)
+        self.process_thread.start()
+
+        self.config_manager.last_state["was_running"] = True
+        self.config_manager.save_config()
+
+        self.update_ui_state(True)
+        self.show_toast(
+            "配置已保存, 启动成功"
+            if self.config_manager.current_server_id
+            else "启动成功"
+        )
+        self.append_log(
+            f"[系统] 已启动代理: {config.get('name', '')} (监听 {config.get('listen')})"
+        )
+
+    def stop_process(self):
+        """停止代理(同时关闭系统代理, 与 Rust 版 stop_proxy 一致)"""
+        was_running = bool(
+            (self.process_thread and self.process_thread.is_running)
+            or ProcessThread.external_running()
+        )
+        if self.process_thread and self.process_thread.is_running:
+            self.process_thread.stop()
+            self.process_thread.wait()
+        self._cleanup_after_stop()
+        if was_running:
+            self.show_toast("代理已停止")
+
+    def on_process_finished(self):
+        """托管进程结束(被手动停止或自行退出)"""
+        if self.process_thread is None:
+            return  # stop_process 已做过清理
+        manual = bool(self.process_thread._manual_stop)
+        self._cleanup_after_stop()
+        if manual:
+            self.show_toast("代理已停止")
+
+    def _cleanup_after_stop(self):
+        """停止后的统一清理: 关闭系统代理 + 恢复 UI + 保存状态"""
+        if self._is_system_proxy_enabled():
+            self._set_windows_proxy(False)
+            self.append_log("[系统] 已自动关闭系统代理")
+
+        self.config_manager.last_state["was_running"] = False
+        self.config_manager.last_state["system_proxy_enabled"] = False
+        self.config_manager.save_config()
+
+        self.process_thread = None
+        self.update_ui_state(False)
+        self.append_log("[系统] 代理已停止")
+
+    def _detect_external_at_startup(self):
+        """启动时检测外部 ech-workers.exe 进程(与 Rust 版 pollStartupStatus 一致)"""
+        if not self.is_running and ProcessThread.external_running():
+            self.config_manager.last_state["was_running"] = True
+            self.config_manager.save_config()
+            self.update_ui_state(True)
+            self.append_log("[系统] 检测到外部 ech-workers.exe 进程正在运行")
+            self.show_toast("检测到外部代理进程正在运行")
+
+    def update_ui_state(self, running):
+        """同步运行状态到 UI 与托盘(窗口按钮/状态灯/托盘菜单统一从这里刷新)"""
+        self.is_running = running
+        self.start_btn.setEnabled(not running)
+        self.stop_btn.setEnabled(running)
+
+        # 托盘菜单项与窗口按钮同步: 改任何一方, 另一方都跟随
+        if self.tray_icon is not None:
+            self.tray_start_action.setEnabled(not running)
+            self.tray_stop_action.setEnabled(running)
+
+        self.status_text.setText("代理运行中" if running else "未连接")
+        self.status_dot.setObjectName("statusDotActive" if running else "statusDot")
+        self.status_dot.style().unpolish(self.status_dot)
+        self.status_dot.style().polish(self.status_dot)
+
+        # 运行中禁用全部配置输入与服务器管理按钮
+        lockable = [
+            self.server_edit,
+            self.token_edit,
+            self.ip_edit,
+            self.ech_toggle,
+            self.ech_edit,
+            self.dns_edit,
+            self.listen_edit,
+            self.routing_combo,
+            self.server_combo,
+            self.add_btn,
+            self.save_btn,
+            self.rename_btn,
+            self.delete_btn,
+        ]
+        for widget in lockable:
+            widget.setEnabled(not running)
+
+    def _poll_status(self):
+        """1 秒轮询: 同步状态灯/系统代理开关(与 Rust 版 setInterval 轮询一致)"""
+        running = bool(self.process_thread and self.process_thread.is_running)
+        if running != self.is_running:
+            self.update_ui_state(running)
+
+        if not self._sys_toggling and sys.platform == "win32":
+            actual = self._is_system_proxy_enabled()
+            if self.sysproxy_toggle.isChecked() != actual:
+                self.sysproxy_toggle.blockSignals(True)
+                self.sysproxy_toggle.setChecked(actual)
+                self.sysproxy_toggle.blockSignals(False)
+            # 同步托盘菜单勾选状态
+            if self.tray_icon and self.tray_sys_action.isChecked() != actual:
+                self.tray_sys_action.blockSignals(True)
+                self.tray_sys_action.setChecked(actual)
+                self.tray_sys_action.blockSignals(False)
+
+    # =====================================================================
+    # 系统代理(注册表方式, 与 Rust 版 sysproxy.rs 一致)
+    # =====================================================================
+
+    def on_system_proxy_changed(self, checked):
+        """系统代理开关切换"""
+        self._sys_toggling = True
+        try:
+            if checked:
+                listen = self.listen_edit.text().strip() or "127.0.0.1:30000"
+                if ":" not in listen:
+                    self.show_toast("监听地址格式无效", is_error=True)
+                    self.sysproxy_toggle.blockSignals(True)
+                    self.sysproxy_toggle.setChecked(False)
+                    self.sysproxy_toggle.blockSignals(False)
+                    return
+                host, port = listen.rsplit(":", 1)
+                self._set_windows_proxy(True, host, port)
+                self.config_manager.last_state["system_proxy_enabled"] = True
+                self.config_manager.save_config()
+                self.show_toast("系统代理已启用")
+                self.append_log(f"[系统] 系统代理已设置: {host}:{port}")
+            else:
+                self._set_windows_proxy(False)
+                self.config_manager.last_state["system_proxy_enabled"] = False
+                self.config_manager.save_config()
+                self.show_toast("系统代理已禁用")
+                self.append_log("[系统] 系统代理已关闭")
+        except Exception as e:  # noqa: BLE001
+            # 失败时恢复开关状态
+            self.sysproxy_toggle.blockSignals(True)
+            self.sysproxy_toggle.setChecked(not checked)
+            self.sysproxy_toggle.blockSignals(False)
+            self.show_toast(f"设置系统代理失败: {e}", is_error=True)
+            self.append_log(f"[系统] 设置系统代理失败: {e}")
+        finally:
+            # 设置完成后稍作延迟再放行轮询回写(与 Rust 版 sysToggling 一致)
+            QTimer.singleShot(1500, lambda: setattr(self, "_sys_toggling", False))
+
+    def _set_windows_proxy(self, enabled, host=None, port=None):
+        """设置/禁用 Windows 系统代理(HKCU Internet Settings + 广播刷新)"""
+        import winreg
+
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
+        )
+        try:
+            if enabled:
+                winreg.SetValueEx(
+                    key, "ProxyServer", 0, winreg.REG_SZ, f"{host}:{port}"
+                )
+                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
+            else:
+                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
+                # 忽略删除失败的错误(可能不存在), 与 Rust 版 disable_system_proxy 一致
+                try:
+                    winreg.DeleteValue(key, "ProxyServer")
+                except FileNotFoundError:
+                    pass
+                try:
+                    winreg.DeleteValue(key, "AutoConfigURL")
+                except FileNotFoundError:
+                    pass
+        finally:
+            winreg.CloseKey(key)
+
+        self._notify_proxy_change()
+
+    def _is_system_proxy_enabled(self):
+        """读取系统代理实际状态(注册表 ProxyEnable)"""
+        if sys.platform != "win32":
+            return False
+        try:
+            import winreg
+
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ)
+            try:
+                value, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                return value != 0
+            finally:
+                winreg.CloseKey(key)
+        except FileNotFoundError:
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _notify_proxy_change(self):
+        """通知系统代理设置已更改(InternetSetOption + WM_SETTINGCHANGE 广播)"""
+        if sys.platform != "win32":
+            return
+        try:
+            from ctypes import windll, wintypes
+
+            INTERNET_OPTION_SETTINGS_CHANGED = 39
+            INTERNET_OPTION_REFRESH = 37
+            windll.wininet.InternetSetOptionW(0, INTERNET_OPTION_SETTINGS_CHANGED, 0, 0)
+            windll.wininet.InternetSetOptionW(0, INTERNET_OPTION_REFRESH, 0, 0)
+
+            # 广播 WM_SETTINGCHANGE "Internet Settings"(与 Rust 版 sysproxy.rs 一致)
+            HWND_BROADCAST = 0xFFFF
+            WM_SETTINGCHANGE = 0x001A
+            SMTO_NORMAL = 0x0
+            SMTO_ABORTIFHUNG = 0x2
+            windll.user32.SendMessageTimeoutW(
+                wintypes.HWND(HWND_BROADCAST),
+                wintypes.UINT(WM_SETTINGCHANGE),
+                wintypes.WPARAM(0),
+                wintypes.LPARAM(0),
+                wintypes.UINT(SMTO_NORMAL | SMTO_ABORTIFHUNG),
+                wintypes.UINT(1000),
+                None,
+            )
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+    def _sync_toggles_from_system(self):
+        """启动时按系统实际状态初始化 开关(与 Rust 版 loadSystemSettings 一致)"""
+        sys_enabled = self._is_system_proxy_enabled()
+        self.sysproxy_toggle.blockSignals(True)
+        self.sysproxy_toggle.setChecked(sys_enabled)
+        self.sysproxy_toggle.blockSignals(False)
+
+        autostart_enabled = self._is_auto_start_enabled()
+        self.autostart_toggle.blockSignals(True)
+        self.autostart_toggle.setChecked(autostart_enabled)
+        self.autostart_toggle.blockSignals(False)
+
+    # =====================================================================
+    # 开机启动(注册表 Run 键, 与 Rust 版 autostart.rs 一致)
+    # =====================================================================
+
+    AUTOSTART_VALUE_NAME = "ECHWorkersClient"
+
+    def _autostart_command(self):
+        """生成本程序的开机启动命令(打包后用 exe 自身, 脚本模式优先 pythonw 免控制台)"""
+        if getattr(sys, "frozen", False):
+            return f'"{Path(sys.executable)}"'
+        script = Path(__file__).absolute()
+        python_dir = Path(sys.executable).parent
+        pythonw = python_dir / "pythonw.exe"
+        python = pythonw if pythonw.exists() else Path(sys.executable)
+        return f'"{python}" "{script}"'
+
+    def _set_auto_start(self, enabled):
+        """设置/取消开机启动(HKCU Software\\Microsoft\\Windows\\CurrentVersion\\Run)"""
+        if sys.platform != "win32":
+            return False
+        try:
+            import winreg
+
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            if enabled:
+                key = winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
+                )
+                try:
+                    winreg.SetValueEx(
+                        key,
+                        self.AUTOSTART_VALUE_NAME,
+                        0,
+                        winreg.REG_SZ,
+                        self._autostart_command(),
+                    )
+                finally:
+                    winreg.CloseKey(key)
+            else:
+                try:
+                    key = winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
+                    )
+                    try:
+                        winreg.DeleteValue(key, self.AUTOSTART_VALUE_NAME)
+                    finally:
+                        winreg.CloseKey(key)
+                except FileNotFoundError:
+                    pass
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(f"设置开机启动失败: {e}")
+            return False
+
+    def _is_auto_start_enabled(self):
+        """检查开机启动是否已启用"""
+        if sys.platform != "win32":
+            return False
+        try:
+            import winreg
+
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ)
+            try:
+                winreg.QueryValueEx(key, self.AUTOSTART_VALUE_NAME)
+                return True
+            finally:
+                winreg.CloseKey(key)
+        except FileNotFoundError:
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    def on_auto_start_changed(self, checked):
+        """开机启动开关切换"""
+        if self._set_auto_start(checked):
+            self.config_manager.last_state["auto_start_checked"] = bool(checked)
+            self.config_manager.save_config()
+            self.show_toast("开机启动已启用" if checked else "开机启动已禁用")
+            self.append_log("[系统] %s开机启动" % ("已设置" if checked else "已取消"))
+        else:
+            self.autostart_toggle.blockSignals(True)
+            self.autostart_toggle.setChecked(not checked)
+            self.autostart_toggle.blockSignals(False)
+            self.show_toast("设置开机启动失败", is_error=True)
+
+    # =====================================================================
+    # 日志(暗色终端风格, ERR 行标红, 与 Rust 版日志渲染一致)
+    # =====================================================================
+
+    def append_log(self, text):
+        """追加日志行(包含 ERR 的行标红)"""
+        import html
+
+        line = text.rstrip("\r\n")
+        if not line:
+            return
+        escaped = html.escape(line)
+        if "ERR" in line:
+            self.log_text.append(f'<span style="color:#ff5555;">{escaped}</span>')
+        else:
+            self.log_text.append(escaped)
+
+    # =====================================================================
+    # 系统托盘(菜单对齐 Rust 版 tray.rs: 启动/停止/系统代理/退出)
+    # =====================================================================
+
+    def _create_app_icon(self):
+        """应用图标(复用模块级绘制函数)"""
+        return _create_global_icon()
+
+    def _init_tray_icon(self):
         """初始化系统托盘图标"""
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
 
-        # 创建系统托盘图标
         self.tray_icon = QSystemTrayIcon(self)
-
-        # 使用黑客帝国风格图标
         try:
-            icon = self._create_matrix_icon()
-            self.tray_icon.setIcon(icon)
-        except:
-            # 如果创建图标失败，使用默认图标
-            try:
-                icon = QIcon()
-                if hasattr(QApplication, "style"):
-                    icon = self.style().standardIcon(self.style().SP_ComputerIcon)
-                self.tray_icon.setIcon(icon)
-            except:
-                pass
-
+            self.tray_icon.setIcon(self._create_app_icon())
+        except Exception:  # noqa: BLE001, S110
+            pass
         self.tray_icon.setToolTip(APP_TITLE)
 
-        # 创建右键菜单
         tray_menu = QMenu(self)
 
-        show_action = QAction("显示窗口", self)
-        show_action.triggered.connect(self.show_window)
-        tray_menu.addAction(show_action)
+        self.tray_start_action = QAction("启动代理", self)
+        self.tray_start_action.triggered.connect(self.start_process)
+        tray_menu.addAction(self.tray_start_action)
 
-        hide_action = QAction("隐藏窗口", self)
-        hide_action.triggered.connect(self.hide)
-        tray_menu.addAction(hide_action)
+        self.tray_stop_action = QAction("停止代理", self)
+        self.tray_stop_action.setEnabled(False)
+        self.tray_stop_action.triggered.connect(self.stop_process)
+        tray_menu.addAction(self.tray_stop_action)
+
+        self.tray_sys_action = QAction("系统代理", self)
+        self.tray_sys_action.setCheckable(True)
+        self.tray_sys_action.setChecked(self._is_system_proxy_enabled())
+        self.tray_sys_action.toggled.connect(self._on_tray_sysproxy_toggled)
+        tray_menu.addAction(self.tray_sys_action)
 
         tray_menu.addSeparator()
 
@@ -1126,1373 +1626,159 @@ class MainWindow(QMainWindow):
         tray_menu.addAction(quit_action)
 
         self.tray_icon.setContextMenu(tray_menu)
-
-        # 双击托盘图标显示/隐藏窗口
-        self.tray_icon.activated.connect(self.tray_icon_activated)
-
-        # 显示托盘图标
+        # 左键单击显示/隐藏窗口(与 Rust 版托盘行为一致)
+        self.tray_icon.activated.connect(self._tray_activated)
         self.tray_icon.show()
 
-    def tray_icon_activated(self, reason):
-        """托盘图标激活事件"""
-        if reason == QSystemTrayIcon.DoubleClick:
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:  # 左键单击
             if self.isVisible():
                 self.hide()
             else:
                 self.show_window()
 
+    def _on_tray_sysproxy_toggled(self, checked):
+        """托盘菜单切换系统代理: 走主界面开关同一条处理路径"""
+        if self.sysproxy_toggle.isChecked() != checked:
+            self.sysproxy_toggle.setChecked(checked)
+
     def show_window(self):
-        """显示窗口"""
         self.show()
         self.raise_()
         self.activateWindow()
 
     def quit_application(self):
-        """退出应用程序"""
-        # 退出前记录当前状态以便下次恢复
+        """退出程序: 停止代理 + 关闭系统代理 + 清理残留进程(与 Rust 版 quit 一致)"""
+        self._quitting = True
+
+        # 保存退出前状态
         try:
-            was_running = bool(
-                self.process_thread
-                and getattr(self.process_thread, "is_running", False)
+            self.config_manager.last_state["was_running"] = False
+            self.config_manager.last_state["system_proxy_enabled"] = False
+            self.config_manager.last_state["auto_start_checked"] = bool(
+                self.autostart_toggle.isChecked()
             )
-            system_proxy = bool(self.system_proxy_enabled)
-            self.config_manager.last_state["was_running"] = was_running
-            self.config_manager.last_state["system_proxy_enabled"] = system_proxy
-            # 记录开机启动复选框的用户选择（与系统实际启用状态可能不同）
-            try:
-                self.config_manager.last_state["auto_start_checked"] = bool(
-                    self.auto_start_check.isChecked()
-                )
-            except:
-                pass
             self.config_manager.save_config()
-        except:
+        except Exception:  # noqa: BLE001, S110
             pass
 
-        # 关闭前清理系统代理
-        if self.system_proxy_enabled:
-            self._set_system_proxy(False)
-
-        # 停止进程
+        # 停止托管进程
         if self.process_thread and self.process_thread.is_running:
             self.process_thread.stop()
             self.process_thread.wait()
 
-        # 隐藏托盘图标
+        # 关闭系统代理
+        try:
+            if self._is_system_proxy_enabled():
+                self._set_windows_proxy(False)
+        except Exception:  # noqa: BLE001, S110
+            pass
+
+        # 清理残留的 ech-workers.exe 进程(与 Rust 版 cleanup_all_processes 一致)
+        if sys.platform == "win32":
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "ech-workers.exe", "/T"],
+                    check=False,
+                    capture_output=True,
+                    creationflags=0x08000000,
+                )
+            except Exception:  # noqa: BLE001, S110
+                pass
+
         if self.tray_icon:
             self.tray_icon.hide()
 
         QApplication.quit()
 
-    def load_china_ip_list_async(self, silent=False):
-        """异步加载中国IP列表（从离线文件读取）
-
-        Args:
-            silent: 是否静默模式（失败时不显示错误）
-        """
-
-        def load_in_thread():
-            try:
-                if not silent:
-                    self.append_log("[系统] 正在加载中国IP列表（离线版本）...\n")
-                ranges = self._load_china_ip_list()
-                if ranges:
-                    self.china_ip_ranges = ranges
-                    if not silent:
-                        self.append_log(
-                            f"[系统] 已加载中国IP列表，共 {len(ranges)} 个IP段\n"
-                        )
-                # 失败时不显示错误（静默模式）
-            except Exception as e:
-                # 静默模式：不显示错误
-                if not silent:
-                    self.append_log(f"[系统] 加载中国IP列表出错: {e}\n")
-
-        thread = threading.Thread(target=load_in_thread, daemon=True)
-        thread.start()
-
-    def _load_china_ip_list(self):
-        """从程序目录读取并解析中国IP列表（离线版本）"""
-        try:
-            # 尝试从缓存读取（永久有效，不检查过期时间）
-            cache_file = self.config_manager.config_dir / "china_ip_list.json"
-            if cache_file.exists():
-                try:
-                    with open(cache_file, "r", encoding="utf-8") as f:
-                        cached_data = json.load(f)
-                        ranges = cached_data.get("ranges", [])
-                        if ranges:
-                            return ranges
-                except:
-                    pass
-
-            # 从程序目录读取IP列表文件（离线版本）
-            app_dir = get_app_dir()
-            ip_list_file = app_dir / CHINA_IP_LIST_FILE
-
-            if not ip_list_file.exists():
-                # 如果文件不存在，返回 None（静默失败）
-                return None
-
-            # 读取文件内容
-            with open(ip_list_file, "r", encoding="utf-8") as f:
-                content = f.read()
-
-            # 解析IP范围
-            ranges = []
-            for line in content.strip().split("\n"):
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-
-                parts = line.split()
-                if len(parts) >= 2:
-                    start_ip = parts[0]
-                    end_ip = parts[1]
-                    try:
-                        start = ipaddress.IPv4Address(start_ip)
-                        end = ipaddress.IPv4Address(end_ip)
-                        ranges.append((int(start), int(end)))
-                    except:
-                        continue
-
-            # 保存到缓存（永久有效）
-            try:
-                import time
-
-                with open(cache_file, "w", encoding="utf-8") as f:
-                    json.dump({"timestamp": time.time(), "ranges": ranges}, f)
-            except:
-                pass
-
-            return ranges
-        except Exception as e:
-            # 静默失败，不打印错误
-            return None
-
-    def _convert_ip_ranges_to_wildcards(self, ranges):
-        """将IP范围转换为Windows ProxyOverride通配符格式"""
-        if not ranges:
-            return []
-
-        wildcards = set()
-
-        for start, end in ranges:
-            start_ip = ipaddress.IPv4Address(start)
-            end_ip = ipaddress.IPv4Address(end)
-
-            start_parts = [int(x) for x in str(start_ip).split(".")]
-            end_parts = [int(x) for x in str(end_ip).split(".")]
-
-            # 如果整个A段相同
-            if start_parts[0] == end_parts[0]:
-                # 检查是否是整个A段 (0.0.0.0 - 255.255.255.255)
-                if (
-                    start_parts[1] == 0
-                    and end_parts[1] == 255
-                    and start_parts[2] == 0
-                    and end_parts[2] == 255
-                    and start_parts[3] == 0
-                    and end_parts[3] == 255
-                ):
-                    wildcards.add(f"{start_parts[0]}.*")
-                # 检查是否是整个B段 (0.0.0.0 - 0.255.255.255)
-                elif (
-                    start_parts[2] == 0
-                    and end_parts[2] == 255
-                    and start_parts[3] == 0
-                    and end_parts[3] == 255
-                ):
-                    wildcards.add(f"{start_parts[0]}.{start_parts[1]}.*")
-                # 检查是否是整个C段 (0.0.0.0 - 0.0.255.255)
-                elif start_parts[3] == 0 and end_parts[3] == 255:
-                    wildcards.add(
-                        f"{start_parts[0]}.{start_parts[1]}.{start_parts[2]}.*"
-                    )
-                else:
-                    # 部分C段，添加所有涉及的IP
-                    # 为了减少数量，只添加C段通配符
-                    for c in range(start_parts[2], end_parts[2] + 1):
-                        wildcards.add(f"{start_parts[0]}.{start_parts[1]}.{c}.*")
-
-        # 优化：合并可以合并的通配符
-        # 例如：1.0.*, 1.1.*, ..., 1.255.* 可以合并为 1.*
-        optimized = set()
-        a_segments = {}  # {A: set(B segments)}
-
-        for wc in wildcards:
-            parts = wc.split(".")
-            if len(parts) == 2 and parts[1] == "*":
-                # A.* 格式，直接添加
-                optimized.add(wc)
-            elif len(parts) == 3 and parts[2] == "*":
-                # A.B.* 格式
-                a = parts[0]
-                if a not in a_segments:
-                    a_segments[a] = set()
-                a_segments[a].add(parts[1])
-            else:
-                # 其他格式，直接添加
-                optimized.add(wc)
-
-        # 检查每个A段是否覆盖了所有B段（0-255），如果是则合并为A.*
-        for a, b_set in a_segments.items():
-            if len(b_set) >= 250:  # 如果覆盖了大部分B段，使用A.*
-                optimized.add(f"{a}.*")
-            else:
-                for b in b_set:
-                    optimized.add(f"{a}.{b}.*")
-
-        return sorted(list(optimized))
-
-    def create_label_edit(self, label_text, edit_widget):
-        """创建标签和输入框"""
-        widget = QWidget()
-        widget.setStyleSheet("background-color: transparent;")
-        layout = QHBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(5)
-        label = QLabel(label_text)
-        label.setMinimumWidth(70)
-        label.setStyleSheet("font-weight: normal;")
-        layout.addWidget(label)
-        layout.addWidget(edit_widget, 1)
-        return widget
-
-    def _apply_window_theme(self, window):
-        """应用窗口主题（特别是标题栏颜色，仅限 Windows）"""
-        if sys.platform != "win32":
-            return
-
-        try:
-            from ctypes import windll, byref, c_int, sizeof
-
-            # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-            # DWMWA_CAPTION_COLOR = 35
-            # DWMWA_TEXT_COLOR = 36
-
-            hwnd = int(window.winId())
-
-            # 开启沉浸式深色模式
-            dark_mode = c_int(1)
-            windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 20, byref(dark_mode), sizeof(dark_mode)
-            )
-
-            # 设置标题栏背景色 (#313244 -> 0x00443231)
-            # 注意：DWM 使用的是 0x00RRGGBB 格式的颜色值，但 DwmSetWindowAttribute 实际上期望 0x00BBGGRR 格式
-            caption_color = c_int(0x00443231)  # #313244
-            windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 35, byref(caption_color), sizeof(caption_color)
-            )
-
-            # 设置标题栏文字颜色 (#cdd6f4 -> 0x00f4d6cd)
-            text_color = c_int(0x00F4D6CD)  # #cdd6f4
-            windll.dwmapi.DwmSetWindowAttribute(
-                hwnd, 36, byref(text_color), sizeof(text_color)
-            )
-        except Exception as e:
-            print(f"应用标题栏主题失败: {e}")
-
-    def _show_warning(self, title, text):
-        """显示带主题的问题对话框"""
-        msg = QMessageBox(self)
-        msg.setIcon(QMessageBox.Warning)
-        msg.setWindowTitle(title)
-        msg.setText(text)
-        msg.setStandardButtons(QMessageBox.Ok)
-        self._apply_window_theme(msg)
-        return msg.exec_()
-
-    def _show_question(self, title, text):
-        """显示带主题的问题确认对话框"""
-        msg = QMessageBox(self)
-        msg.setIcon(QMessageBox.Question)
-        msg.setWindowTitle(title)
-        msg.setText(text)
-        msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        msg.setDefaultButton(QMessageBox.No)
-        self._apply_window_theme(msg)
-        return msg.exec_()
-
-    def _get_input_text(self, title, label, text=""):
-        """显示带主题的输入对话框"""
-        dialog = QInputDialog(self)
-        dialog.setWindowTitle(title)
-        dialog.setLabelText(label)
-        dialog.setTextValue(text)
-        self._apply_window_theme(dialog)
-        ok = dialog.exec_()
-        return dialog.textValue(), ok
-
-    def init_server_combo(self):
-        """初始化服务器下拉框（首次加载）"""
-        # 暂时断开信号，避免触发 on_server_changed
-        try:
-            self.server_combo.currentIndexChanged.disconnect()
-        except:
-            pass
-
-        self.server_combo.clear()
-        sorted_servers = sorted(self.config_manager.servers, key=lambda x: x["name"])
-        for server in sorted_servers:
-            self.server_combo.addItem(server["name"], server["id"])
-
-        # 选中当前服务器
-        current = self.config_manager.get_current_server()
-        if current:
-            for i in range(self.server_combo.count()):
-                if self.server_combo.itemData(i) == current["id"]:
-                    self.server_combo.setCurrentIndex(i)
-                    break
-
-        # 重新连接信号
-        self.server_combo.currentIndexChanged.connect(self.on_server_changed)
-
-    def load_server_config(self):
-        """加载服务器配置"""
-        # 只更新界面，不刷新 combo（避免递归）
-        server = self.config_manager.get_current_server()
-        if server:
-            self.real_server_address = server.get("server", "")
-            self.server_edit.setText(
-                self._get_masked_server_text(self.real_server_address)
-            )
-            self.listen_edit.setText(server.get("listen", ""))
-            self.token_edit.setText(server.get("token", ""))
-            self.ip_edit.setText(server.get("ip", ""))
-            self.dns_edit.setText(server.get("dns", ""))
-            self.ech_edit.setText(server.get("ech", ""))
-            # 加载分流模式
-            routing_mode = server.get("routing_mode", "bypass_cn")
-            for i in range(self.routing_combo.count()):
-                if self.routing_combo.itemData(i) == routing_mode:
-                    self.routing_combo.setCurrentIndex(i)
-                    break
-
-    def refresh_server_combo(self):
-        """刷新服务器下拉框"""
-        # 暂时断开信号连接，避免递归
-        try:
-            self.server_combo.currentIndexChanged.disconnect()
-        except:
-            pass
-
-        self.server_combo.clear()
-
-        # 确保有服务器
-        if not self.config_manager.servers:
-            # 如果没有服务器，添加默认服务器
-            self.config_manager.add_default_server()
-
-        sorted_servers = sorted(self.config_manager.servers, key=lambda x: x["name"])
-        for server in sorted_servers:
-            self.server_combo.addItem(server["name"], server["id"])
-
-        # 确保有当前服务器
-        current = self.config_manager.get_current_server()
-        if current:
-            # 查找并选中当前服务器
-            found = False
-            for i in range(self.server_combo.count()):
-                if self.server_combo.itemData(i) == current["id"]:
-                    self.server_combo.setCurrentIndex(i)
-                    found = True
-                    break
-
-            # 如果找不到当前服务器，选中第一个
-            if not found and self.server_combo.count() > 0:
-                self.server_combo.setCurrentIndex(0)
-                # 更新当前服务器ID
-                if self.server_combo.itemData(0):
-                    self.config_manager.current_server_id = self.server_combo.itemData(
-                        0
-                    )
-        else:
-            # 如果没有当前服务器，选中第一个
-            if self.server_combo.count() > 0:
-                self.server_combo.setCurrentIndex(0)
-                # 更新当前服务器ID
-                if self.server_combo.itemData(0):
-                    self.config_manager.current_server_id = self.server_combo.itemData(
-                        0
-                    )
-
-        # 重新连接信号
-        self.server_combo.currentIndexChanged.connect(self.on_server_changed)
-
-    def get_control_values(self):
-        """获取界面输入值"""
-        server = self.config_manager.get_current_server()
-        if not server:
-            # 如果没有当前服务器，创建一个临时配置
-            import uuid
-
-            server = {
-                "id": str(uuid.uuid4()),
-                "name": "临时配置",
-            }
-
-        # 创建副本并更新为界面当前值
-        server = server.copy()
-
-        # 处理脱敏显示逻辑：如果当前没有焦点，说明显示的是脱敏文本，使用存好的 real_server_address
-        if self.server_edit.hasFocus():
-            server["server"] = self.server_edit.text()
-            self.real_server_address = server["server"]
-        else:
-            server["server"] = self.real_server_address
-
-        server["listen"] = self.listen_edit.text()
-        server["token"] = self.token_edit.text()
-        server["ip"] = self.ip_edit.text()
-        server["dns"] = self.dns_edit.text()
-        server["ech"] = self.ech_edit.text()
-
-        # 保存分流模式
-        routing_mode = self.routing_combo.currentData()
-        if routing_mode:
-            server["routing_mode"] = routing_mode
-        else:
-            # 如果没有选择，使用默认值
-            server["routing_mode"] = server.get("routing_mode", "bypass_cn")
-
-        return server
-
-    def on_server_changed(self):
-        """服务器选择改变"""
-        if self.process_thread and self.process_thread.is_running:
-            # 暂时断开信号，恢复选择
-            self.server_combo.currentIndexChanged.disconnect()
-            current = self.config_manager.get_current_server()
-            if current:
-                for i in range(self.server_combo.count()):
-                    if self.server_combo.itemData(i) == current["id"]:
-                        self.server_combo.setCurrentIndex(i)
-                        break
-            self.server_combo.currentIndexChanged.connect(self.on_server_changed)
-            self._show_warning("提示", "请先停止当前连接后再切换服务器")
-            return
-
-        index = self.server_combo.currentIndex()
-        if index >= 0:
-            server_id = self.server_combo.itemData(index)
-            if server_id and server_id != self.config_manager.current_server_id:
-                # 先保存当前编辑框的值到当前服务器（如果有的话）
-                current_server = self.config_manager.get_current_server()
-                if current_server:
-                    # 将当前编辑框的值保存到当前服务器
-                    if self.server_edit.hasFocus():
-                        current_server["server"] = self.server_edit.text()
-                        self.real_server_address = current_server["server"]
-                    else:
-                        current_server["server"] = self.real_server_address
-
-                    current_server["listen"] = self.listen_edit.text()
-                    current_server["token"] = self.token_edit.text()
-                    current_server["ip"] = self.ip_edit.text()
-                    current_server["dns"] = self.dns_edit.text()
-                    current_server["ech"] = self.ech_edit.text()
-                    # 保存分流模式
-                    routing_mode = self.routing_combo.currentData()
-                    if routing_mode:
-                        current_server["routing_mode"] = routing_mode
-                    self.config_manager.update_server(current_server)
-
-                # 切换到新服务器
-                self.config_manager.current_server_id = server_id
-                # 暂时断开信号，避免递归
-                self.server_combo.currentIndexChanged.disconnect()
-                # 加载新服务器的配置到界面
-                self.load_server_config()
-                self.server_combo.currentIndexChanged.connect(self.on_server_changed)
-                # 保存配置
-                self.config_manager.save_config()
-
-    def add_server(self):
-        """添加服务器"""
-        name, ok = self._get_input_text(
-            "新增服务器", "请输入服务器名称:", text="新服务器"
-        )
-        if ok and name.strip():
-            name = name.strip()
-            if any(s["name"] == name for s in self.config_manager.servers):
-                self._show_warning("提示", "服务器名称已存在")
-                return
-
-            # 获取当前界面输入的值作为新服务器的默认值
-            current = self.get_control_values()
-            # 创建新服务器，只复制配置值，不复制 id 和 name
-            new_server = {
-                "server": current.get("server", "") if current else "",
-                "listen": (
-                    current.get("listen", "127.0.0.1:30000")
-                    if current
-                    else "127.0.0.1:30000"
-                ),
-                "token": current.get("token", "") if current else "",
-                "ip": current.get("ip", "saas.sin.fan") if current else "saas.sin.fan",
-                "dns": (
-                    current.get("dns", "dns.alidns.com/dns-query")
-                    if current
-                    else "dns.alidns.com/dns-query"
-                ),
-                "ech": (
-                    current.get("ech", "cloudflare-ech.com")
-                    if current
-                    else "cloudflare-ech.com"
-                ),
-                "routing_mode": (
-                    current.get("routing_mode", "bypass_cn") if current else "bypass_cn"
-                ),
-                "name": name,
-            }
-            # 添加服务器（会自动生成新的 id）
-            self.config_manager.add_server(new_server)
-            self.config_manager.save_config()
-            self.refresh_server_combo()
-            # 切换到新添加的服务器
-            for i in range(self.server_combo.count()):
-                if self.server_combo.itemText(i) == name:
-                    self.server_combo.setCurrentIndex(i)
-                    break
-            self.load_server_config()
-            self.append_log(f"[系统] 已添加新服务器: {name}\n")
-
-    def save_server(self):
-        """保存服务器配置"""
-        server = self.get_control_values()
-        if server:
-            self.config_manager.update_server(server)
-            self.config_manager.save_config()
-            self.append_log(f'[系统] 服务器 "{server["name"]}" 配置已保存\n')
-
-    def delete_server(self):
-        """删除服务器"""
-        if len(self.config_manager.servers) <= 1:
-            self._show_warning("提示", "至少需要保留一个服务器配置")
-            return
-
-        server = self.config_manager.get_current_server()
-        if server:
-            reply = self._show_question(
-                "确认删除",
-                f'确定要删除服务器 "{server["name"]}" 吗？',
-            )
-            if reply == QMessageBox.Yes:
-                name = server["name"]
-                deleted_id = server["id"]
-
-                # 删除服务器
-                self.config_manager.delete_server(deleted_id)
-                self.config_manager.save_config()
-
-                # 刷新下拉框（会自动选中新的当前服务器）
-                self.refresh_server_combo()
-
-                # 加载新当前服务器的配置
-                self.load_server_config()
-
-                self.append_log(f"[系统] 已删除服务器: {name}\n")
-
-    def rename_server(self):
-        """重命名服务器"""
-        server = self.config_manager.get_current_server()
-        if server:
-            new_name, ok = self._get_input_text(
-                "重命名服务器", "请输入新的服务器名称:", text=server["name"]
-            )
-            if ok and new_name.strip():
-                new_name = new_name.strip()
-                if any(
-                    s["name"] == new_name and s["id"] != server["id"]
-                    for s in self.config_manager.servers
-                ):
-                    self._show_warning("提示", "服务器名称已存在")
-                    return
-
-                old_name = server["name"]
-                server["name"] = new_name
-                self.config_manager.update_server(server)
-                self.config_manager.save_config()
-                self.refresh_server_combo()
-                self.append_log(f"[系统] 服务器已重命名: {old_name} -> {new_name}\n")
-
-    def start_process(self):
-        """启动进程"""
-        server = self.get_control_values()
-
-        if not server.get("server"):
-            self._show_warning("提示", "请输入服务地址")
-            return
-
-        if not server.get("listen"):
-            self._show_warning("提示", "请输入监听地址")
-            return
-
-        self.config_manager.update_server(server)
-        self.config_manager.save_config()
-
-        self.process_thread = ProcessThread(server)
-        self.process_thread.log_output.connect(self.append_log)
-        self.process_thread.process_finished.connect(self.on_process_finished)
-        self.process_thread.start()
-
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        # self.proxy_btn.setEnabled(True)  # 已移除
-        self.server_edit.setEnabled(False)
-        self.listen_edit.setEnabled(False)
-        self.server_combo.setEnabled(False)
-        self.append_log(f"[系统] 已启动服务器: {server['name']}\n")
-
-        # 保存上次运行状态
-        try:
-            self.config_manager.last_state["was_running"] = True
-            self.config_manager.save_config()
-        except:
-            pass
-
-        # 如果勾选了系统代理，尝试设置
-        if self.proxy_check.isChecked():
-            routing_mode = self.routing_combo.currentData()
-            if routing_mode != "none":
-                if self._set_system_proxy(True):
-                    self.system_proxy_enabled = True
-                    self.append_log("[系统] 已自动开启系统代理\n")
-                    # 保存系统代理状态
-                    try:
-                        self.config_manager.last_state["system_proxy_enabled"] = True
-                        self.config_manager.save_config()
-                    except:
-                        pass
-                else:
-                    self.append_log("[系统] 警告: 自动开启系统代理失败\n")
-            else:
-                self.append_log('[系统] 分流模式为"不改变代理"，跳过自动设置系统代理\n')
-
-        # 如果中国IP列表未加载，尝试加载（从离线文件）
-        if self.china_ip_ranges is None:
-            self.load_china_ip_list_async(silent=True)
-
-    def stop_process(self):
-        """停止进程"""
-        if self.process_thread:
-            self.process_thread.stop()
-            self.process_thread.wait()
-        self.on_process_finished()
-
-    def on_process_finished(self):
-        """进程结束"""
-        # 停止时自动清理系统代理
-        if self.system_proxy_enabled:
-            self._set_system_proxy(False)
-            self.system_proxy_enabled = False
-            # 同步保存系统代理状态
-            try:
-                self.config_manager.last_state["system_proxy_enabled"] = False
-                self.config_manager.save_config()
-            except:
-                pass
-            # self.proxy_btn.setText("设置系统代理") # 已移除
-            self.append_log("[系统] 已自动清理系统代理\n")
-
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        # self.proxy_btn.setEnabled(False)  # 已移除
-        self.server_edit.setEnabled(True)
-        self.listen_edit.setEnabled(True)
-        self.server_combo.setEnabled(True)
-        self.append_log("[系统] 进程已停止。\n")
-
-        # 保存运行状态
-        try:
-            self.config_manager.last_state["was_running"] = False
-            self.config_manager.save_config()
-        except:
-            pass
-
-    def on_auto_start_changed(self):
-        """开机启动改变"""
-        enabled = self.auto_start_check.isChecked()
-        if self._set_auto_start(enabled):
-            self.append_log(f"[系统] {'已设置' if enabled else '已取消'}开机启动\n")
-            # 保存用户的选择到 last_state
-            try:
-                self.config_manager.last_state["auto_start_checked"] = bool(enabled)
-                self.config_manager.save_config()
-            except:
-                pass
-        else:
-            self.auto_start_check.setChecked(not enabled)
-            QMessageBox.warning(self, "错误", "设置开机启动失败")
-
-    def _set_auto_start(self, enabled):
-        """设置开机启动（跨平台）"""
-        try:
-            if sys.platform == "win32":
-                # Windows: 使用注册表
-                import winreg
-
-                key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-                app_name = "ECHWorkersClient"
-
-                if enabled:
-                    # 获取程序路径（支持打包后的可执行文件）
-                    app_path = get_app_dir() / "gui.py"
-                    if not app_path.exists() and getattr(sys, "frozen", False):
-                        # 如果是打包后的可执行文件，直接使用可执行文件路径
-                        app_path = Path(sys.executable)
-                        cmd = f'"{app_path}"'
-                    else:
-                        # 开发模式：使用 Python 运行脚本
-                        python_path = sys.executable
-                        cmd = f'"{python_path}" "{app_path}"'
-
-                    try:
-                        key = winreg.OpenKey(
-                            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
-                        )
-                        winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, cmd)
-                        winreg.CloseKey(key)
-                        return True
-                    except Exception as e:
-                        print(f"设置开机启动失败: {e}")
-                        return False
-                else:
-                    try:
-                        key = winreg.OpenKey(
-                            winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
-                        )
-                        winreg.DeleteValue(key, app_name)
-                        winreg.CloseKey(key)
-                        return True
-                    except FileNotFoundError:
-                        # 如果值不存在，也算成功
-                        return True
-                    except Exception as e:
-                        print(f"删除开机启动失败: {e}")
-                        return False
-            else:
-                # macOS/Linux: 使用 LaunchAgents 或 systemd
-                if sys.platform == "darwin":
-                    # macOS
-                    plist_path = (
-                        Path.home()
-                        / "Library"
-                        / "LaunchAgents"
-                        / "com.echworkers.client.plist"
-                    )
-                    if enabled:
-                        # 获取程序路径（支持打包后的可执行文件）
-                        app_path = get_app_dir() / "gui.py"
-                        if not app_path.exists() and getattr(sys, "frozen", False):
-                            # 如果是打包后的可执行文件，直接使用可执行文件路径
-                            app_path = Path(sys.executable)
-                            plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.echworkers.client</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{app_path}</string>
-        <string>-autostart</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-</dict>
-</plist>"""
-                        else:
-                            # 开发模式：使用 Python 运行脚本
-                            python_path = sys.executable
-                            plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.echworkers.client</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>{python_path}</string>
-        <string>{app_path}</string>
-        <string>-autostart</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-</dict>
-</plist>"""
-                        try:
-                            plist_path.parent.mkdir(parents=True, exist_ok=True)
-                            with open(plist_path, "w") as f:
-                                f.write(plist_content)
-                            return True
-                        except Exception as e:
-                            print(f"创建启动项失败: {e}")
-                            return False
-                    else:
-                        try:
-                            if plist_path.exists():
-                                plist_path.unlink()
-                            return True
-                        except Exception as e:
-                            print(f"删除启动项失败: {e}")
-                            return False
-                else:
-                    # Linux: 使用 systemd user service（简化实现）
-                    return False  # Linux 暂不支持
-        except Exception as e:
-            print(f"设置开机启动失败: {e}")
-            return False
-
-    def _is_auto_start_enabled(self):
-        """检查是否已启用开机启动"""
-        try:
-            if sys.platform == "win32":
-                import winreg
-
-                key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-                app_name = "ECHWorkersClient"
-                try:
-                    key = winreg.OpenKey(
-                        winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_READ
-                    )
-                    winreg.QueryValueEx(key, app_name)
-                    winreg.CloseKey(key)
-                    return True
-                except FileNotFoundError:
-                    return False
-            elif sys.platform == "darwin":
-                plist_path = (
-                    Path.home()
-                    / "Library"
-                    / "LaunchAgents"
-                    / "com.echworkers.client.plist"
-                )
-                return plist_path.exists()
-            else:
-                return False
-        except:
-            return False
-
-    def clear_log(self):
-        """清空日志"""
-        self.log_text.clear()
-
-    def append_log(self, text):
-        """追加日志"""
-        # 去除末尾的换行符
-        text = text.rstrip()
-        if not text:
-            return
-
-        cursor = self.log_text.textCursor()
-        cursor.movePosition(QTextCursor.End)
-
-        # 设置行距更紧凑的段落格式
-        block_format = QTextBlockFormat()
-        # 设置行高为 100% (默认可能更大)
-        block_format.setLineHeight(100, QTextBlockFormat.ProportionalHeight)
-        # 设置段后间距为 0
-        block_format.setBottomMargin(0)
-        block_format.setTopMargin(0)
-
-        # 如果是第一行（文档为空），直接设置当前块格式并插入文本
-        # 避免第一行前面出现空行
-        if self.log_text.document().isEmpty():
-            cursor.setBlockFormat(block_format)
-            cursor.insertText(text)
-        else:
-            # 否则插入新块
-            cursor.insertBlock(block_format)
-            cursor.insertText(text)
-
-        self.log_text.setTextCursor(cursor)
-        self.log_text.ensureCursorVisible()
-
-        # 限制日志长度（使用更安全的方式，避免 QTextCursor 信号问题）
-        if self.log_text.document().blockCount() > 1000:
-            try:
-                # 获取文档内容
-                doc = self.log_text.document()
-                # 删除前100行
-                cursor = QTextCursor(doc)
-                cursor.movePosition(QTextCursor.Start)
-                for _ in range(100):
-                    cursor.movePosition(QTextCursor.Down, QTextCursor.MoveAnchor)
-                cursor.movePosition(QTextCursor.Start, QTextCursor.KeepAnchor)
-                cursor.removeSelectedText()
-            except:
-                # 如果出错，直接清空并保留最后900行
-                try:
-                    content = self.log_text.toPlainText()
-                    lines = content.split("\n")
-                    if len(lines) > 900:
-                        self.log_text.setPlainText("\n".join(lines[-900:]))
-                except:
-                    pass
-
-    def update_auto_start_checkbox(self):
-        """更新开机启动复选框状态"""
-        self.auto_start_check.setChecked(self._is_auto_start_enabled())
-
-    def restore_last_state(self):
-        """根据上次退出时保存的状态恢复运行/代理设置（不强制改变开机启动）"""
-        last = getattr(
-            self.config_manager,
-            "last_state",
-            {
-                "was_running": False,
-                "system_proxy_enabled": False,
-                "auto_start_checked": False,
-            },
-        )
-
-        # 恢复代理复选框状态（但不要触发信号）
-        try:
-            self.proxy_check.blockSignals(True)
-            self.proxy_check.setChecked(bool(last.get("system_proxy_enabled", False)))
-        finally:
-            self.proxy_check.blockSignals(False)
-
-        # 恢复开机启动复选框显示：优先使用上次保存的用户选择，若无则使用系统实际设置
-        try:
-            auto_pref = last.get("auto_start_checked", None)
-            if auto_pref is None:
-                # 使用系统实际设置
-                self.update_auto_start_checkbox()
-            else:
-                try:
-                    self.auto_start_check.blockSignals(True)
-                    self.auto_start_check.setChecked(bool(auto_pref))
-                finally:
-                    self.auto_start_check.blockSignals(False)
-        except:
-            pass
-
-        # 如果上次是运行状态，自动尝试启动（延迟一点，确保 UI 已就绪）
-        if last.get("was_running", False):
-            if not (self.process_thread and self.process_thread.is_running):
-                try:
-                    from PyQt5.QtCore import QTimer
-
-                    QTimer.singleShot(150, self.start_process)
-                except:
-                    self.start_process()
-
-    def on_routing_changed(self):
-        """分流模式改变"""
-        # 如果已经设置了系统代理，重新设置以应用新的绕过规则
-        if self.system_proxy_enabled:
-            routing_mode = self.routing_combo.currentData()
-            if routing_mode == "none":
-                # 如果切换到"不改变代理"，自动关闭系统代理
-                if self._set_system_proxy(False):
-                    self.system_proxy_enabled = False
-                    # 更新 UI 状态，暂时断开信号避免递归
-                    self.proxy_check.blockSignals(True)
-                    self.proxy_check.setChecked(False)
-                    self.proxy_check.blockSignals(False)
-                    self.append_log(
-                        '[系统] 分流模式已切换为"不改变代理"，已关闭系统代理\n'
-                    )
-            else:
-                # 重新设置系统代理以应用新的绕过规则
-                if self._set_system_proxy(True):
-                    mode_name = self.routing_combo.currentText()
-                    self.append_log(
-                        f'[系统] 分流模式已切换为"{mode_name}"，已更新系统代理设置\n'
-                    )
-        # 分流模式变化时需要重新连接信号
-        if not hasattr(self, "proxy_check"):
-            pass
-        elif (
-            self.proxy_check.isChecked()
-            and self.process_thread
-            and self.process_thread.is_running
-        ):
-            # 如果正在运行且勾选了系统代理，刷新代理设置
-            if self._set_system_proxy(True):
-                mode_name = self.routing_combo.currentText()
-                self.append_log(
-                    f'[系统] 分流模式已切换为"{mode_name}"，已更新系统代理设置\n'
-                )
-
-    def on_proxy_changed(self):
-        """系统代理复选框状态改变"""
-        # 如果程序未在运行，只记录状态，不做操作
-        if not self.process_thread or not self.process_thread.is_running:
-            return
-
-        enabled = self.proxy_check.isChecked()
-        routing_mode = self.routing_combo.currentData()
-
-        if enabled:
-            if routing_mode == "none":
-                QMessageBox.information(
-                    self, "提示", '当前分流模式为"不改变代理"，无法设置系统代理'
-                )
-                self.proxy_check.blockSignals(True)
-                self.proxy_check.setChecked(False)
-                self.proxy_check.blockSignals(False)
-                return
-
-            if self._set_system_proxy(True):
-                self.system_proxy_enabled = True
-                self.append_log("[系统] 已设置系统代理\n")
-                # 保存系统代理状态
-                try:
-                    self.config_manager.last_state["system_proxy_enabled"] = True
-                    self.config_manager.save_config()
-                except:
-                    pass
-            else:
-                self.proxy_check.blockSignals(True)
-                self.proxy_check.setChecked(False)
-                self.proxy_check.blockSignals(False)
-                QMessageBox.warning(self, "错误", "设置系统代理失败")
-        else:
-            if self._set_system_proxy(False):
-                self.system_proxy_enabled = False
-                self.append_log("[系统] 已关闭系统代理\n")
-                # 保存系统代理状态
-                try:
-                    self.config_manager.last_state["system_proxy_enabled"] = False
-                    self.config_manager.save_config()
-                except:
-                    pass
-            else:
-                self.proxy_check.blockSignals(True)
-                self.proxy_check.setChecked(True)
-                self.proxy_check.blockSignals(False)
-                QMessageBox.warning(self, "错误", "关闭系统代理失败")
-
-    def toggle_system_proxy(self):
-        """已废弃，保留作为兼容"""
-        pass
-
-    def _set_system_proxy(self, enabled):
-        """设置系统代理（跨平台）"""
-        try:
-            # 获取当前监听地址
-            listen = self.listen_edit.text()
-            if not listen and enabled:
-                self.append_log("[系统] 监听地址为空，无法设置系统代理\n")
-                return False
-
-            # 获取分流模式
-            routing_mode = self.routing_combo.currentData()
-            if not routing_mode:
-                routing_mode = "bypass_cn"  # 默认值
-
-            # 如果是"不改变代理"模式，不设置系统代理
-            if routing_mode == "none":
-                if enabled:
-                    self.append_log('[系统] 分流模式为"不改变代理"，跳过系统代理设置\n')
-                return True
-
-            # 注意：分流功能已在 Go 程序中实现，系统代理只需设置为全局代理
-            # Go 程序会根据 -routing 参数自动处理分流
-
-            if sys.platform == "win32":
-                return self._set_windows_proxy(enabled, listen, routing_mode)
-            elif sys.platform == "darwin":
-                return self._set_macos_proxy(enabled, listen, routing_mode)
-            else:
-                self.append_log("[系统] Linux 暂不支持自动设置系统代理\n")
-                return False
-        except Exception as e:
-            self.append_log(f"[系统] 设置系统代理失败: {e}\n")
-            import traceback
-
-            self.append_log(f"[系统] 错误详情: {traceback.format_exc()}\n")
-            return False
-
-    def _get_proxy_bypass_list(self, routing_mode):
-        """获取代理绕过列表（分流已在 Go 程序中实现，这里只设置本地和内网绕过）"""
-        # 基础绕过列表（本地和内网）
-        # 注意：分流功能已在 Go 程序中实现，系统代理设置为全局代理
-        # Go 程序会根据分流模式自动决定哪些流量走代理，哪些直连
-        base_bypass = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>"
-        return base_bypass
-
-    def _set_windows_proxy(self, enabled, listen, routing_mode):
-        """设置 Windows 系统代理"""
-        try:
-            import winreg
-
-            # Internet Settings 注册表路径
-            key_path = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
-            )
-
-            if enabled:
-                # Windows 11 需要直接使用 IP:端口 格式，不使用 socks= 前缀
-                # 解析监听地址，提取 IP 和端口
-                if ":" in listen:
-                    proxy_server = listen
-                else:
-                    proxy_server = f"127.0.0.1:{listen}"
-                winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, proxy_server)
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-                # 根据分流模式设置绕过列表
-                bypass_list = self._get_proxy_bypass_list(routing_mode)
-                self.append_log(f"[系统] 设置绕过列表，长度: {len(bypass_list)} 字符\n")
-                winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, bypass_list)
-                self.append_log(
-                    f"[系统] Windows 代理已设置: {proxy_server}, 分流模式: {routing_mode}\n"
-                )
-            else:
-                # 关闭代理
-                winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-
-            winreg.CloseKey(key)
-
-            # 通知系统代理设置已更改
-            try:
-                from ctypes import windll
-
-                INTERNET_OPTION_SETTINGS_CHANGED = 39
-                INTERNET_OPTION_REFRESH = 37
-                windll.wininet.InternetSetOptionW(
-                    0, INTERNET_OPTION_SETTINGS_CHANGED, 0, 0
-                )
-                windll.wininet.InternetSetOptionW(0, INTERNET_OPTION_REFRESH, 0, 0)
-            except:
-                pass
-
-            return True
-        except Exception as e:
-            self.append_log(f"[系统] Windows 代理设置失败: {e}\n")
-            return False
-
-    def _get_macos_bypass_list(self, routing_mode):
-        """获取 macOS 代理绕过列表（分流已在 Go 程序中实现，这里只设置本地和内网绕过）"""
-        # 基础绕过列表（本地和内网）
-        # 注意：分流功能已在 Go 程序中实现，系统代理设置为全局代理
-        # Go 程序会根据分流模式自动决定哪些流量走代理，哪些直连
-        base_bypass = [
-            "localhost",
-            "127.*",
-            "10.*",
-            "172.16.*",
-            "172.17.*",
-            "172.18.*",
-            "172.19.*",
-            "172.20.*",
-            "172.21.*",
-            "172.22.*",
-            "172.23.*",
-            "172.24.*",
-            "172.25.*",
-            "172.26.*",
-            "172.27.*",
-            "172.28.*",
-            "172.29.*",
-            "172.30.*",
-            "172.31.*",
-            "192.168.*",
-            "*.local",
-            "169.254.*",
-        ]
-        return base_bypass
-
-    def _set_macos_proxy(self, enabled, listen, routing_mode):
-        """设置 macOS 系统代理"""
-        try:
-            # 解析监听地址
-            if ":" in listen:
-                host, port = listen.rsplit(":", 1)
-            else:
-                host, port = "127.0.0.1", listen
-
-            # 获取当前网络服务名称
-            result = subprocess.run(
-                ["networksetup", "-listallnetworkservices"],
-                capture_output=True,
-                text=True,
-            )
-
-            # 解析网络服务列表（跳过第一行说明）
-            services = [
-                line.strip()
-                for line in result.stdout.strip().split("\n")[1:]
-                if line.strip() and not line.startswith("*")
-            ]
-
-            # 获取绕过列表
-            bypass_list = self._get_macos_bypass_list(routing_mode)
-            bypass_string = " ".join(bypass_list)
-
-            for service in services:
-                try:
-                    if enabled:
-                        # 设置 SOCKS 代理
-                        subprocess.run(
-                            [
-                                "networksetup",
-                                "-setsocksfirewallproxy",
-                                service,
-                                host,
-                                port,
-                            ],
-                            capture_output=True,
-                            check=True,
-                        )
-                        # 设置绕过列表
-                        subprocess.run(
-                            [
-                                "networksetup",
-                                "-setsocksfirewallproxybypassdomains",
-                                service,
-                            ]
-                            + bypass_list,
-                            capture_output=True,
-                            check=True,
-                        )
-                        subprocess.run(
-                            [
-                                "networksetup",
-                                "-setsocksfirewallproxystate",
-                                service,
-                                "on",
-                            ],
-                            capture_output=True,
-                            check=True,
-                        )
-                    else:
-                        # 关闭 SOCKS 代理
-                        subprocess.run(
-                            [
-                                "networksetup",
-                                "-setsocksfirewallproxystate",
-                                service,
-                                "off",
-                            ],
-                            capture_output=True,
-                            check=True,
-                        )
-                except subprocess.CalledProcessError:
-                    # 某些网络服务可能不支持代理设置，忽略错误
-                    pass
-
-            return True
-        except Exception as e:
-            self.append_log(f"[系统] macOS 代理设置失败: {e}\n")
-            return False
-
     def closeEvent(self, event):
-        """窗口关闭事件"""
-        # 如果系统托盘可用，最小化到托盘而不是关闭
-        if self.tray_icon and self.tray_icon.isVisible():
+        """窗口关闭: 有托盘时隐藏到托盘(与 Rust 版 hide_window_to_tray 一致)"""
+        if self.tray_icon and self.tray_icon.isVisible() and not self._quitting:
             event.ignore()
             self.hide()
-            self.tray_icon.showMessage(
-                APP_TITLE, "程序已最小化到系统托盘", QSystemTrayIcon.Information, 2000
-            )
         else:
-            # 如果没有托盘图标，正常关闭
-            # 关闭前清理系统代理
-            if self.system_proxy_enabled:
-                self._set_system_proxy(False)
-                self.append_log("[系统] 程序关闭，已清理系统代理\n")
-
-            # 停止进程
-            if self.process_thread and self.process_thread.is_running:
-                self.process_thread.stop()
-                self.process_thread.wait()
-
+            self.quit_application()
             event.accept()
 
-    def auto_start(self):
-        """自动启动"""
-        if not (self.process_thread and self.process_thread.is_running):
-            server = self.get_control_values()
-            if server and server.get("server") and server.get("listen"):
-                self.start_process()
-                self.append_log("[系统] 开机自动启动代理\n")
 
-    def eventFilter(self, source, event):
-        """事件过滤器：处理显示与隐藏"""
-        # 安全检查：确保控件已初始化
-        if (
-            not hasattr(self, "token_edit")
-            or not hasattr(self, "server_edit")
-            or not hasattr(self, "ip_edit")
-        ):
-            return super().eventFilter(source, event)
-
-        if source == self.token_edit or source == self.ip_edit:
-            edit_widget = source
-            if event.type() == QEvent.FocusIn:
-                # 获得焦点时显示明文
-                edit_widget.setEchoMode(QLineEdit.Normal)
-            elif event.type() == QEvent.FocusOut:
-                # 失去焦点时显示掩码
-                edit_widget.setEchoMode(QLineEdit.Password)
-        elif source == self.server_edit:
-            if event.type() == QEvent.FocusIn:
-                # 获得焦点时显示真实地址
-                self.server_edit.setText(self.real_server_address)
-            elif event.type() == QEvent.FocusOut:
-                # 失去焦点时，保存当前值并显示脱敏地址
-                self.real_server_address = self.server_edit.text()
-                self.server_edit.setText(
-                    self._get_masked_server_text(self.real_server_address)
-                )
-
-        return super().eventFilter(source, event)
-
-    def _get_masked_server_text(self, text):
-        """对服务器地址进行脱敏处理，保留后缀、端口和路径"""
-        if not text:
-            return ""
-
-        # 尝试匹配协议、主机名和其他部分（端口/路径）
-        import re
-
-        # 分离出：协议(可选), 主机名, 剩余部分(端口+路径)
-        match = re.match(r"^((?:[a-z]+://)?)([^:/\s]+)(.*)$", text, re.I)
-        if not match:
-            return text  # 格式不符合，直接返回原样
-
-        proto, host, rest = match.groups()
-
-        # 对 host 进行脱敏
-        parts = host.split(".")
-        if len(parts) > 1:
-            # 常见域名后缀处理
-            lower_host = host.lower()
-            if lower_host.endswith(".workers.dev") and len(parts) >= 2:
-                suffix = "workers.dev"
-                masked = "********"
-                return f"{proto}{masked}.{suffix}{rest}"
-            else:
-                # 通用逻辑：保留最后两个部分 (如 example.com)
-                if len(parts) >= 2:
-                    suffix = ".".join(parts[-2:])
-                    masked = "********"
-                    return f"{proto}{masked}.{suffix}{rest}"
-
-        # 只有一部分 (如 localhost) 或不满足上述条件
-        # 如果长度较长，遮掩前部
-        if len(host) > 4:
-            return f"{proto}****{host[-4:]}{rest}"
-        return f"{proto}****{rest}" if host else f"{proto}****{rest}"
+# 单实例命名管道 key(与 Rust 版 single-instance 插件行为一致)
+SINGLE_INSTANCE_KEY = "ECHWorkersClientGui"
 
 
 def main():
     app = QApplication(sys.argv)
+
+    # 全局字体对齐 Rust 版 font-family: Segoe UI + 中文回退微软雅黑
+    # (Qt 默认字体在中文 Windows 上会落到宋体, 视觉上与 Web 版差异大)
+    font = QFont()
+    if hasattr(font, "setFamilies"):
+        font.setFamilies(["Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei"])
+    else:
+        font.setFamily("Microsoft YaHei")
+    font.setPointSize(9)
+    app.setFont(font)
+
+    # 单实例保护: 已有实例运行时, 通知其唤起主窗口后本次进程直接退出
+    probe = QLocalSocket()
+    probe.connectToServer(SINGLE_INSTANCE_KEY)
+    if probe.waitForConnected(300):
+        probe.write(b"activate")
+        probe.flush()
+        probe.waitForBytesWritten(300)
+        probe.disconnectFromServer()
+        return 0
+
+    # 成为唯一实例: 清理可能的残留监听后开始接客
+    QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+    instance_server = QLocalServer()
+    if not instance_server.listen(SINGLE_INSTANCE_KEY):
+        print("单实例监听失败:", instance_server.errorString())
+
+    app.setWindowIcon(_create_global_icon())
     window = MainWindow()
+
+    # 收到后续实例的 activate 消息 → 显示并聚焦主窗口
+    def _on_new_instance():
+        client = instance_server.nextPendingConnection()
+        if client is None:
+            return
+        client.waitForReadyRead(300)
+        client.readAll()
+        window.show_window()
+
+    instance_server.newConnection.connect(_on_new_instance)
+
     window.show()
     sys.exit(app.exec_())
+
+
+def _create_global_icon():
+    """模块级图标绘制(圆角底 + 白色闪电, 供窗口/托盘使用)"""
+    icon = QIcon()
+    for size in (16, 32, 48, 64, 128, 256):
+        pixmap = QPixmap(size, size)
+        pixmap.fill(QColor(0, 0, 0, 0))
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#667eea"))
+        painter.drawRoundedRect(0, 0, size, size, size / 5, size / 5)
+        painter.setBrush(QColor("#ffffff"))
+        s = size
+        bolt = QPolygonF(
+            [
+                QPointF(s * 0.55, s * 0.12),
+                QPointF(s * 0.25, s * 0.55),
+                QPointF(s * 0.45, s * 0.55),
+                QPointF(s * 0.38, s * 0.88),
+                QPointF(s * 0.72, s * 0.42),
+                QPointF(s * 0.50, s * 0.42),
+            ]
+        )
+        painter.drawPolygon(bolt)
+        painter.end()
+        icon.addPixmap(pixmap)
+    return icon
 
 
 if __name__ == "__main__":
