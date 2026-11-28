@@ -9,6 +9,8 @@
 - **系统托盘**: 最小化到系统托盘，支持托盘菜单操作
 - **开机自启**: 支持开机自动启动功能
 - **路由模式**: 支持全局模式、绕过中国大陆等多种路由规则
+- **ECH 开关**: 每个服务器可单独开启/禁用 ECH（禁用时不会向 CLI 传递 `-use-ech`）
+- **单实例运行**: 重复双击程序不会多开，只会把已打开的窗口显示到最前面
 - **进程监控**: 实时监控服务进程状态，异常退出自动重启
 
 ## 开发环境要求
@@ -46,7 +48,8 @@ ECHWorkersGUI/
 ├── .gitignore              # Git忽略文件配置
 ├── ECHWorkersGUI/          # 主项目目录
 │   ├── ECHWorkersGUI.csproj # 项目文件
-│   ├── Program.cs          # 程序入口点
+│   ├── Program.cs          # 程序入口点（单实例检查）
+│   ├── SingleInstance.cs   # 单实例控制（防止多开、激活已有窗口）
 │   ├── App.cs              # 主窗体代码（包含核心业务逻辑）
 │   ├── App.Designer.cs     # 窗体设计器代码
 │   ├── App.resx            # 窗体资源文件
@@ -123,6 +126,7 @@ dotnet run --project ECHWorkersGUI/ECHWorkersGUI.csproj
   示例："C:\Users\Administrator\AppData\Roaming\ECHWorkersClient\config.json"
 
 - 包含服务器配置、代理设置等
+- 每个服务器的 `use_ech` 字段控制是否给 CLI 传 `-use-ech`（旧配置缺少该字段时默认按开启处理）
 
 ## 注意事项
 
