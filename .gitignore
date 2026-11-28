@@ -1,3 +1,4 @@
 test
 tools
 .vscode/*
+*.exe
