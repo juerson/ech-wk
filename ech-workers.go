@@ -1,26 +1,30 @@
 package main
 
+// ech-wk 客户端:本地 SOCKS5/HTTP 代理,经 WebSocket + ECH 连接 Cloudflare Worker。
+//
+// 模块划分:
+//   ech-workers.go  入口 + 代理服务器(SOCKS5/HTTP/UDP) + 隧道/直连
+//   ech.go          ECH 管理器(开关/缓存/到期刷新/熔断降级)
+//   doh.go          DoH 客户端 + DNS 防泄漏解析器(fail-closed/缓存/守卫)
+//   router.go       分流规则引擎(clash 风格文本规则)
+
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -35,445 +39,423 @@ var (
 	token       string
 	dnsServer   string
 	echDomain   string
-	routingMode string // 分流模式: "global", "bypass_cn", "none"
+	routingMode string
 
-	echListMu sync.RWMutex
-	echList   []byte
+	useECH         bool
+	ruleConfigPath string
+	directDNS      string
+	classifyDNS    string
+	fallbackSystem bool
+	wsPoolSize     int
+	logLevelFlag   string
+	serverModeFlag string
 
-	// 中国IP列表（IPv4）
-	chinaIPRangesMu sync.RWMutex
-	chinaIPRanges   []ipRange
+	exeDir string
 
-	// 中国IP列表（IPv6）
-	chinaIPV6RangesMu sync.RWMutex
-	chinaIPV6Ranges   []ipRangeV6
+	// 模块句柄(main 中按依赖顺序初始化)
+	echMgr       *echManager
+	directDoh    *dohClient
+	tunnelDns    *tunneledDoh
+	resolver     *dnsResolver
+	globalRouter atomic.Pointer[router]
+	globalWSPool atomic.Pointer[wsPool]
 )
-
-// ipRange 表示一个IPv4 IP范围
-type ipRange struct {
-	start uint32
-	end   uint32
-}
-
-// ipRangeV6 表示一个IPv6 IP范围
-type ipRangeV6 struct {
-	start [16]byte
-	end   [16]byte
-}
 
 func init() {
 	flag.StringVar(&listenAddr, "l", "127.0.0.1:30000", "代理监听地址 (支持 SOCKS5 和 HTTP)")
 	flag.StringVar(&serverAddr, "f", "", "服务端地址 (格式: x.x.workers.dev:443)")
-	flag.StringVar(&serverIP, "ip", "", "指定服务端 IP（绕过 DNS 解析）")
+	flag.StringVar(&serverIP, "ip", "", "服务端优选 IP 池(逗号分隔:字面 IP / IPv4/IPv6 CIDR 段 / 域名;每次连接随机取 IP 竞速)")
 	flag.StringVar(&token, "token", "", "身份验证令牌")
-	flag.StringVar(&dnsServer, "dns", "dns.alidns.com/dns-query", "ECH 查询 DoH 服务器")
+	flag.StringVar(&dnsServer, "dns", "https://223.5.5.5/dns-query", "ECH 查询 DoH 服务器(建议字面 IP)")
 	flag.StringVar(&echDomain, "ech", "cloudflare-ech.com", "ECH 查询域名")
-	flag.StringVar(&routingMode, "routing", "global", "分流模式: global(全局代理), bypass_cn(跳过中国大陆), none(不改变代理)")
+	flag.BoolVar(&useECH, "use-ech", false, "是否启用 ECH(默认关闭,查询/握手失败自动降级普通 TLS)")
+	flag.StringVar(&routingMode, "routing", "rule", "分流模式: rule(规则分流,默认) global(全局代理) none(全部直连); bypass_cn 等价 rule")
+	flag.StringVar(&ruleConfigPath, "rule-config", "rules.yaml", "分流规则文件(clash 风格 YAML;相对可执行文件目录)")
+	flag.StringVar(&directDNS, "direct-dns", "https://223.5.5.5/dns-query", "直连域名解析 DoH(建议字面 IP)")
+	flag.StringVar(&classifyDNS, "classify-dns", "https://dns.google/dns-query", "分类判定/UDP 中继 DoH(经 Worker 隧道在出口侧解析;端点不能是 Cloudflare 自家)")
+	flag.BoolVar(&fallbackSystem, "fallback-system", false, "DoH 失败时回退系统 DNS(有泄漏风险,默认关闭)")
+	flag.IntVar(&wsPoolSize, "ws-pool", 2, "WebSocket 预建池大小(后台维持已握手空闲连接,消除每连接握手延迟;0=禁用)")
+	flag.StringVar(&logLevelFlag, "log-level", "", "日志级别: error|warn|info|debug(默认 info;也可用 ECH_LOG_LEVEL)")
+	flag.StringVar(&serverModeFlag, "server-mode", "auto", "服务端类型: auto|worker|do(auto 自动探测;do 关闭预建池并降低竞速)")
 }
 
 func main() {
 	flag.Parse()
+	if logLevelFlag != "" && !setLogLevel(logLevelFlag) {
+		logWarn("启动", "未知日志级别: %s,使用默认 info", logLevelFlag)
+	}
+	initExeDir()
 
 	if serverAddr == "" {
-		log.Fatal("必须指定服务端地址 -f\n\n示例:\n  ./client -l 127.0.0.1:1080 -f your-worker.workers.dev:443 -token your-token")
+		logError("启动", "必须指定服务端地址 -f\n\n示例:\n  ./client -l 127.0.0.1:30000 -f your-worker.workers.dev:443 -token your-token")
+		os.Exit(1)
 	}
 
-	log.Printf("[启动] 正在获取 ECH 配置...")
-	if err := prepareECH(); err != nil {
-		log.Fatalf("[启动] 获取 ECH 配置失败: %v", err)
+	// 模式归一化:bypass_cn 保留为 rule 的兼容别名(GUI 默认值)
+	switch routingMode {
+	case "rule", "global", "none":
+	case "bypass_cn":
+		logInfo("分流", "bypass_cn 已并入 rule 模式(默认规则即中国大陆分流)")
+		routingMode = "rule"
+	default:
+		logWarn("分流", "未知的分流模式: %s,使用 rule", routingMode)
+		routingMode = "rule"
 	}
 
-	// 加载中国IP列表（如果需要）
-	if routingMode == "bypass_cn" {
-		log.Printf("[启动] 分流模式: 跳过中国大陆，正在加载中国IP列表...")
-		ipv4Count := 0
-		ipv6Count := 0
+	// 1. 直连 DoH(先建,ECH 查询端点引导也用它;缺省字面 IP,零引导)
+	directDoh = newDohClient("direct-dns", normalizeDoHURL(directDNS), false, "")
+	globalDirectDoh = directDoh
 
-		if err := loadChinaIPList(); err != nil {
-			log.Printf("[警告] 加载中国IPv4列表失败: %v", err)
-		} else {
-			chinaIPRangesMu.RLock()
-			ipv4Count = len(chinaIPRanges)
-			chinaIPRangesMu.RUnlock()
-		}
+	// 2. ECH(默认关闭;开启后查询/刷新失败自动降级,不阻塞启动)
+	echMgr = newECHManager(useECH, echDomain, dnsServer)
+	if err := echMgr.init(); err != nil {
+		logWarn("启动", "ECH 初始化失败,已降级普通 TLS(后台将持续重试): %v", err)
+	}
 
-		if err := loadChinaIPV6List(); err != nil {
-			log.Printf("[警告] 加载中国IPv6列表失败: %v", err)
-		} else {
-			chinaIPV6RangesMu.RLock()
-			ipv6Count = len(chinaIPV6Ranges)
-			chinaIPV6RangesMu.RUnlock()
-		}
+	// 3. DoH 客户端与防泄漏解析器
+	//    分类判定/UDP 中继的 DNS 经 Worker 隧道在出口侧解析(不落本地/国内 DNS)
+	tunnelDns = newTunneledDoh("tunnel-dns", normalizeDoHURL(classifyDNS))
+	resolver = newDNSResolver(directDoh, tunnelDns, fallbackSystem)
+	globalResolver = resolver
 
-		if ipv4Count > 0 || ipv6Count > 0 {
-			log.Printf("[启动] 已加载 %d 个中国IPv4段, %d 个中国IPv6段", ipv4Count, ipv6Count)
+	// 4. 服务端类型探测:仅根据地址做轻量 HTTP 探测(非 WS,不进 DO);
+	//    探测不明确时按保守模式(无预建池、单候选)运行,避免误判 DO 造成额度浪费。
+	//    探测在后台进行,不阻塞启动;确认 Worker 后再启用预建池。
+	go func() {
+		setServerMode(resolveServerMode(serverModeFlag, serverAddr))
+		logInfo("连接", "部署类型: %s", getServerMode())
+		ensureWSPool()
+	}()
+
+	// 5. 规则引擎(rule 模式)
+	switch routingMode {
+	case "rule":
+		rt, err := loadRouter(resolveExeRelative(ruleConfigPath))
+		if err != nil {
+			logWarn("规则", "规则加载失败,所有目标走代理: %v", err)
 		} else {
-			log.Printf("[警告] 未加载到任何中国IP列表，将使用默认规则")
+			globalRouter.Store(rt)
+			rt.startAutoUpdate()
+			logInfo("启动", "分流模式: 规则分流(%s)", rt.stats())
 		}
-	} else if routingMode == "global" {
-		log.Printf("[启动] 分流模式: 全局代理")
-	} else if routingMode == "none" {
-		log.Printf("[启动] 分流模式: 不改变代理（直连模式）")
-	} else {
-		log.Printf("[警告] 未知的分流模式: %s，使用默认模式 global", routingMode)
-		routingMode = "global"
+	case "global":
+		logInfo("启动", "分流模式: 全局代理")
+	default:
+		logInfo("启动", "分流模式: 全部直连")
 	}
 
 	runProxyServer(listenAddr)
 }
 
-// ======================== 工具函数 ========================
-
-// ipToUint32 将IP地址转换为uint32
-func ipToUint32(ip net.IP) uint32 {
-	ip = ip.To4()
-	if ip == nil {
-		return 0
+// initExeDir 记录可执行文件目录(规则文件/规则集缓存基于此)
+func initExeDir() {
+	exePath, err := os.Executable()
+	if err != nil {
+		exeDir, _ = os.Getwd()
+		return
 	}
-	return uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
+	exeDir = filepath.Dir(exePath)
 }
 
-// isChinaIP 检查IP是否在中国IP列表中（支持IPv4和IPv6）
-func isChinaIP(ipStr string) bool {
-	ip := net.ParseIP(ipStr)
-	if ip == nil {
-		return false
+// ======================== 服务端类型(Worker / DO) ========================
+
+type serverMode int32
+
+const (
+	modeUnknown serverMode = iota
+	modeWorker
+	modeDO
+)
+
+func (m serverMode) String() string {
+	switch m {
+	case modeWorker:
+		return "Worker"
+	case modeDO:
+		return "DO"
+	default:
+		return "未知"
 	}
+}
 
-	// 检查IPv4
-	if ip.To4() != nil {
-		ipUint32 := ipToUint32(ip)
-		if ipUint32 == 0 {
-			return false
+var serverModeValue atomic.Int32
+
+func getServerMode() serverMode  { return serverMode(serverModeValue.Load()) }
+func setServerMode(m serverMode) { serverModeValue.Store(int32(m)) }
+
+// resolveServerMode 解析 -server-mode / ECH_SERVER_MODE;auto 时按地址做轻量探测。
+func resolveServerMode(flagVal, addr string) serverMode {
+	for _, v := range []string{flagVal, os.Getenv("ECH_SERVER_MODE")} {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "worker":
+			return modeWorker
+		case "do":
+			return modeDO
 		}
+	}
+	host, port, _, err := parseServerAddr(addr)
+	if err != nil {
+		return modeUnknown
+	}
+	return probeServerMode(host, port)
+}
 
-		chinaIPRangesMu.RLock()
-		defer chinaIPRangesMu.RUnlock()
+// ensureWSPool 后台探测确认部署类型后启用预建池:
+// 仅 Worker 部署且未禁用时启用;DO 同一路径落到同一 DO,空闲池连接既占会话又可能冲突。
+func ensureWSPool() {
+	if routingMode == "none" || wsPoolSize <= 0 {
+		return
+	}
+	switch getServerMode() {
+	case modeWorker:
+		globalWSPool.Store(newWSPool(wsPoolSize, func() (*websocket.Conn, error) {
+			return dialWebSocketWithECH(1)
+		}))
+		logInfo("连接", "WebSocket 预建池已启用(空闲目标 %d 条,-ws-pool 调整/0 关闭)", wsPoolSize)
+	case modeDO:
+		logInfo("连接", "检测到 DO 部署: 已关闭预建池，候选竞速降为 1")
+	default:
+		logInfo("连接", "部署类型未识别: 使用保守模式(无预建池, 单候选)")
+	}
+}
 
-		// 二分查找
-		left, right := 0, len(chinaIPRanges)
-		for left < right {
-			mid := (left + right) / 2
-			r := chinaIPRanges[mid]
-			if ipUint32 < r.start {
-				right = mid
-			} else if ipUint32 > r.end {
-				left = mid + 1
-			} else {
-				return true
+// probeServerMode 用轻量 HTTP GET 判断部署类型(非 WS 请求,不会进入 DO)。
+// 当前服务端特征:
+//
+//	Worker: GET /ping -> 200 application/json {"status":"ok"}
+//	DO:     GET /ping -> 200 text/plain "404 Not found!"
+//
+// 这是启发式判断:服务端改响应后可能失效,此时返回 unknown,调用方走保守模式。
+func probeServerMode(host, port string) serverMode {
+	ips := workerCandidateIPs(host)
+	if len(ips) == 0 {
+		if ip := net.ParseIP(host); ip != nil {
+			ips = []net.IP{ip}
+		} else {
+			return modeUnknown
+		}
+	}
+	for i, ip := range ips {
+		if i >= 2 {
+			break
+		}
+		status, ctype, body, err := probeHTTPOnce(host, port, ip.String(), "/ping")
+		if err == nil {
+			if m := classifyProbe(status, ctype, body); m != modeUnknown {
+				return m
+			}
+			status, ctype, body, err = probeHTTPOnce(host, port, ip.String(), "/")
+			if err == nil {
+				if m := classifyProbe(status, ctype, body); m != modeUnknown {
+					return m
+				}
 			}
 		}
-		return false
 	}
-
-	// 检查IPv6
-	ipBytes := ip.To16()
-	if ipBytes == nil {
-		return false
-	}
-
-	var ipArray [16]byte
-	copy(ipArray[:], ipBytes)
-
-	chinaIPV6RangesMu.RLock()
-	defer chinaIPV6RangesMu.RUnlock()
-
-	// 二分查找IPv6
-	left, right := 0, len(chinaIPV6Ranges)
-	for left < right {
-		mid := (left + right) / 2
-		r := chinaIPV6Ranges[mid]
-
-		// 比较起始IP
-		cmpStart := compareIPv6(ipArray, r.start)
-		if cmpStart < 0 {
-			right = mid
-			continue
-		}
-
-		// 比较结束IP
-		cmpEnd := compareIPv6(ipArray, r.end)
-		if cmpEnd > 0 {
-			left = mid + 1
-			continue
-		}
-
-		// 在范围内
-		return true
-	}
-	return false
+	return modeUnknown
 }
 
-// compareIPv6 比较两个IPv6地址，返回 -1, 0, 或 1
-func compareIPv6(a, b [16]byte) int {
-	for i := 0; i < 16; i++ {
-		if a[i] < b[i] {
-			return -1
-		} else if a[i] > b[i] {
-			return 1
-		}
-	}
-	return 0
-}
-
-// downloadIPList 下载IP列表文件
-func downloadIPList(url, filePath string) error {
-	log.Printf("[下载] 正在下载 IP 列表: %s", url)
-
-	client := &http.Client{
-		Timeout: 30 * time.Second,
-	}
-
-	resp, err := client.Get(url)
+func probeHTTPOnce(host, port, ip, path string) (status int, contentType, body string, err error) {
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(ip, port), echMgr.tlsConfigFor(host))
 	if err != nil {
-		return fmt.Errorf("下载失败: %w", err)
+		return 0, "", "", err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ech-probe\r\nConnection: close\r\n\r\n", path, host)
+	if _, err := io.WriteString(conn, req); err != nil {
+		return 0, "", "", err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		return 0, "", "", err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载失败: HTTP %d", resp.StatusCode)
-	}
-
-	// 读取内容
-	content, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("读取下载内容失败: %w", err)
-	}
-
-	// 保存到文件
-	if err := os.WriteFile(filePath, content, 0644); err != nil {
-		return fmt.Errorf("保存文件失败: %w", err)
-	}
-
-	log.Printf("[下载] 已保存到: %s", filePath)
-	return nil
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return resp.StatusCode, resp.Header.Get("Content-Type"), string(raw), nil
 }
 
-// loadChinaIPList 从程序目录加载中国IP列表
-func loadChinaIPList() error {
-	// 获取可执行文件所在目录
-	exePath, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("获取可执行文件路径失败: %w", err)
+func classifyProbe(status int, contentType, body string) serverMode {
+	if strings.Contains(body, "Durable Object") {
+		return modeDO
 	}
-	exeDir := filepath.Dir(exePath)
-	ipListFile := filepath.Join(exeDir, "chn_ip.txt")
-
-	// 如果文件不存在，尝试当前目录
-	if _, err := os.Stat(ipListFile); os.IsNotExist(err) {
-		ipListFile = "chn_ip.txt"
+	if status != http.StatusOK {
+		return modeUnknown
 	}
-
-	// 检查文件是否存在或为空
-	needDownload := false
-	if info, err := os.Stat(ipListFile); os.IsNotExist(err) {
-		needDownload = true
-		log.Printf("[加载] IPv4 列表文件不存在，将自动下载")
-	} else if info.Size() == 0 {
-		needDownload = true
-		log.Printf("[加载] IPv4 列表文件为空，将自动下载")
+	b := strings.TrimSpace(body)
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "application/json") &&
+		strings.Contains(b, `"status"`) && strings.Contains(b, `"ok"`) {
+		return modeWorker
 	}
-
-	// 如果需要下载，先下载文件
-	if needDownload {
-		url := "https://raw.githubusercontent.com/mayaxcn/china-ip-list/refs/heads/master/chn_ip.txt"
-		if err := downloadIPList(url, ipListFile); err != nil {
-			return fmt.Errorf("自动下载 IPv4 列表失败: %w", err)
-		}
+	// 当前 Worker 的 / 返回 "Hello World!",DO 的 / 返回 "hello world!"
+	if strings.Contains(b, "Hello World!") {
+		return modeWorker
 	}
-
-	file, err := os.Open(ipListFile)
-	if err != nil {
-		return fmt.Errorf("打开IP列表文件失败: %w", err)
+	if strings.Contains(b, "hello world!") {
+		return modeDO
 	}
-	defer file.Close()
-
-	var ranges []ipRange
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			continue
-		}
-
-		startIP := net.ParseIP(parts[0])
-		endIP := net.ParseIP(parts[1])
-		if startIP == nil || endIP == nil {
-			continue
-		}
-
-		start := ipToUint32(startIP)
-		end := ipToUint32(endIP)
-		if start > 0 && end > 0 && start <= end {
-			ranges = append(ranges, ipRange{start: start, end: end})
-		}
+	// DO 的非 WS 路径统一返回 "404 Not found!"(HTTP 200)
+	if strings.Contains(b, "Not found") || strings.Contains(b, "not found") {
+		return modeDO
 	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("读取IP列表文件失败: %w", err)
-	}
-
-	if len(ranges) == 0 {
-		return errors.New("IP列表为空")
-	}
-
-	// 按起始IP排序
-	for i := 0; i < len(ranges)-1; i++ {
-		for j := i + 1; j < len(ranges); j++ {
-			if ranges[i].start > ranges[j].start {
-				ranges[i], ranges[j] = ranges[j], ranges[i]
-			}
-		}
-	}
-
-	chinaIPRangesMu.Lock()
-	chinaIPRanges = ranges
-	chinaIPRangesMu.Unlock()
-
-	return nil
+	return modeUnknown
 }
 
-// loadChinaIPV6List 从程序目录加载中国IPv6 IP列表
-func loadChinaIPV6List() error {
-	// 获取可执行文件所在目录
-	exePath, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("获取可执行文件路径失败: %w", err)
+// noteServerModeHeaders 用 101 响应头兜底确认 Worker 模式(不覆盖已确定的 DO)。
+func noteServerModeHeaders(h http.Header) {
+	if getServerMode() != modeUnknown {
+		return
 	}
-	exeDir := filepath.Dir(exePath)
-	ipListFile := filepath.Join(exeDir, "chn_ip_v6.txt")
-
-	// 如果文件不存在，尝试当前目录
-	if _, err := os.Stat(ipListFile); os.IsNotExist(err) {
-		ipListFile = "chn_ip_v6.txt"
+	if h.Get("Access-Control-Allow-Origin") != "" || h.Get("Sec-WebSocket-Protocol") != "" {
+		setServerMode(modeWorker)
+		logInfo("连接", "部署类型已确认为 Worker")
 	}
-
-	// 检查文件是否存在或为空
-	needDownload := false
-	if info, err := os.Stat(ipListFile); os.IsNotExist(err) {
-		needDownload = true
-		log.Printf("[加载] IPv6 列表文件不存在，将自动下载")
-	} else if info.Size() == 0 {
-		needDownload = true
-		log.Printf("[加载] IPv6 列表文件为空，将自动下载")
-	}
-
-	// 如果需要下载，先下载文件
-	if needDownload {
-		url := "https://raw.githubusercontent.com/mayaxcn/china-ip-list/refs/heads/master/chn_ip_v6.txt"
-		if err := downloadIPList(url, ipListFile); err != nil {
-			log.Printf("[警告] 自动下载 IPv6 列表失败: %v，将跳过 IPv6 支持", err)
-			return nil // IPv6 列表下载失败不算致命错误
-		}
-	}
-
-	file, err := os.Open(ipListFile)
-	if err != nil {
-		// 文件打开失败，不算致命错误
-		log.Printf("[警告] 打开 IPv6 IP列表文件失败: %v，将跳过 IPv6 支持", err)
-		return nil
-	}
-	defer file.Close()
-
-	var ranges []ipRangeV6
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			continue
-		}
-
-		startIP := net.ParseIP(parts[0])
-		endIP := net.ParseIP(parts[1])
-		if startIP == nil || endIP == nil {
-			continue
-		}
-
-		// 转换为16字节数组
-		startBytes := startIP.To16()
-		endBytes := endIP.To16()
-		if startBytes == nil || endBytes == nil {
-			continue
-		}
-
-		var start, end [16]byte
-		copy(start[:], startBytes)
-		copy(end[:], endBytes)
-
-		// 检查范围是否有效
-		if compareIPv6(start, end) <= 0 {
-			ranges = append(ranges, ipRangeV6{start: start, end: end})
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("读取IPv6 IP列表文件失败: %w", err)
-	}
-
-	if len(ranges) == 0 {
-		// IPv6列表为空不算错误，可能文件不存在或为空
-		return nil
-	}
-
-	// 按起始IP排序
-	for i := 0; i < len(ranges)-1; i++ {
-		for j := i + 1; j < len(ranges); j++ {
-			if compareIPv6(ranges[i].start, ranges[j].start) > 0 {
-				ranges[i], ranges[j] = ranges[j], ranges[i]
-			}
-		}
-	}
-
-	chinaIPV6RangesMu.Lock()
-	chinaIPV6Ranges = ranges
-	chinaIPV6RangesMu.Unlock()
-
-	return nil
 }
 
-// shouldBypassProxy 根据分流模式判断是否应该绕过代理（直连）
-func shouldBypassProxy(targetHost string) bool {
-	if routingMode == "none" {
-		// "不改变代理"模式：所有流量都直连
-		return true
-	}
-	if routingMode == "global" {
-		// "全局代理"模式：所有流量都走代理
+// ======================== DO 额度熔断 ========================
+
+var quotaBlockedUntil atomic.Int64
+
+func nextUTCMidnight() time.Time {
+	now := time.Now().UTC()
+	return time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+}
+
+func formatCST(t time.Time) string {
+	return t.In(time.FixedZone("CST", 8*3600)).Format("2006-01-02 15:04")
+}
+
+func quotaBlocked() bool {
+	until := quotaBlockedUntil.Load()
+	if until == 0 {
 		return false
 	}
-	if routingMode == "bypass_cn" {
-		// "跳过中国大陆"模式：检查是否是中国IP
-		// 先尝试解析为IP
-		if ip := net.ParseIP(targetHost); ip != nil {
-			return isChinaIP(targetHost)
-		}
-		// 如果是域名，先解析IP
-		ips, err := net.LookupIP(targetHost)
-		if err != nil {
-			// 解析失败，默认走代理
-			return false
-		}
-		// 检查所有解析到的IP，如果有一个是中国IP，就直连
-		for _, ip := range ips {
-			if isChinaIP(ip.String()) {
-				return true
-			}
-		}
-		// 都不是中国IP，走代理
+	if time.Now().Unix() >= until {
+		quotaBlockedUntil.Store(0)
 		return false
 	}
-	// 未知模式，默认走代理
-	return false
+	return true
+}
+
+func quotaError() error {
+	until := quotaBlockedUntil.Load()
+	return fmt.Errorf("DO 免费额度已用尽，暂停自动重拨至 %s（北京时间）", formatCST(time.Unix(until, 0)))
+}
+
+func isQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "exceeded allowed duration") ||
+		strings.Contains(s, "durable objects free tier")
+}
+
+func blockQuota() {
+	until := nextUTCMidnight().Unix()
+	if !quotaBlockedUntil.CompareAndSwap(0, until) {
+		return
+	}
+	logError("额度", "DO 免费时长已用尽，已暂停自动重拨至 %s（北京时间）；建议改用普通 Worker", formatCST(time.Unix(until, 0)))
+	if p := globalWSPool.Load(); p != nil {
+		p.close()
+	}
+}
+
+// resolveExeRelative 相对路径基于可执行文件目录,绝对路径直用
+func resolveExeRelative(path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(exeDir, path)
+}
+
+// ======================== 分流判定 ========================
+
+// routeDecision 统一分流入口:global/none 短路,rule 走规则引擎
+func routeDecision(host string) ruleAction {
+	a, _ := routeDecisionEx(host)
+	return a
+}
+
+// routeDecisionEx 额外返回是否命中广告过滤来源(仅用于日志展示)
+func routeDecisionEx(host string) (ruleAction, bool) {
+	switch routingMode {
+	case "global":
+		return actionProxy, false
+	case "none":
+		return actionDirect, false
+	}
+	rt := globalRouter.Load()
+	if rt == nil {
+		return actionProxy, false
+	}
+	return rt.routeDomainEx(host, resolver)
+}
+
+// resolveHostIPs 解析直连目标(fail-closed:只走加密 DoH,不触碰系统 DNS)
+func resolveHostIPs(host string) ([]net.IP, error) {
+	if resolver == nil {
+		return nil, errors.New("DNS 解析器未初始化")
+	}
+	return resolver.ResolveFor(host, groupDirect)
+}
+
+// dialIPRacing 并行竞速拨号:首个成功立即返回并中断其余候选。
+// TCP DialContext 感知 ctx 取消立即中止拨号;已成功的落选连接由 drain 协程关闭。
+func dialIPRacing(ips []net.IP, port string) (net.Conn, error) {
+	if len(ips) == 0 {
+		return nil, errors.New("无可拨号 IP")
+	}
+	type result struct {
+		idx  int
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, len(ips))
+	cancels := make([]context.CancelFunc, len(ips))
+	for i, ip := range ips {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancels[i] = cancel
+		go func(idx int, ip net.IP, ctx context.Context) {
+			d := &net.Dialer{Timeout: 10 * time.Second}
+			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+			ch <- result{idx: idx, conn: conn, err: err}
+		}(i, ip, ctx)
+	}
+
+	var firstErr error
+	for i := 0; i < len(ips); i++ {
+		r := <-ch
+		if r.err != nil {
+			cancels[r.idx]()
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		// 首个成功:中断其余候选,并后台收尾(关闭迟到的成功连接)
+		for j, cancel := range cancels {
+			if j != r.idx {
+				cancel()
+			}
+		}
+		cancels[r.idx]()
+		if tc, ok := r.conn.(*net.TCPConn); ok {
+			tc.SetNoDelay(true)
+		}
+		go func(remaining int) {
+			for k := 0; k < remaining; k++ {
+				if rr := <-ch; rr.conn != nil {
+					rr.conn.Close()
+				}
+			}
+		}(len(ips) - i - 1)
+		return r.conn, nil
+	}
+	return nil, firstErr
 }
 
 func isNormalCloseError(err error) bool {
@@ -488,297 +470,6 @@ func isNormalCloseError(err error) bool {
 		strings.Contains(errStr, "broken pipe") ||
 		strings.Contains(errStr, "connection reset by peer") ||
 		strings.Contains(errStr, "normal closure")
-}
-
-// ======================== ECH 支持 ========================
-
-const typeHTTPS = 65
-
-func prepareECH() error {
-	echBase64, err := queryHTTPSRecord(echDomain, dnsServer)
-	if err != nil {
-		return fmt.Errorf("DNS 查询失败: %w", err)
-	}
-	if echBase64 == "" {
-		return errors.New("未找到 ECH 参数")
-	}
-	raw, err := base64.StdEncoding.DecodeString(echBase64)
-	if err != nil {
-		return fmt.Errorf("ECH 解码失败: %w", err)
-	}
-	echListMu.Lock()
-	echList = raw
-	echListMu.Unlock()
-	log.Printf("[ECH] 配置已加载，长度: %d 字节", len(raw))
-	return nil
-}
-
-func refreshECH() error {
-	log.Printf("[ECH] 刷新配置...")
-	return prepareECH()
-}
-
-func getECHList() ([]byte, error) {
-	echListMu.RLock()
-	defer echListMu.RUnlock()
-	if len(echList) == 0 {
-		return nil, errors.New("ECH 配置未加载")
-	}
-	return echList, nil
-}
-
-func buildTLSConfigWithECH(serverName string, echList []byte) (*tls.Config, error) {
-	roots, err := x509.SystemCertPool()
-	if err != nil {
-		return nil, fmt.Errorf("加载系统根证书失败: %w", err)
-	}
-
-	if echList == nil || len(echList) == 0 {
-		return nil, errors.New("ECH 配置为空，这是必需功能")
-	}
-
-	config := &tls.Config{
-		MinVersion: tls.VersionTLS13,
-		ServerName: serverName,
-		RootCAs:    roots,
-	}
-
-	// 使用反射设置 ECH 字段（ECH 是核心功能，必须设置成功）
-	if err := setECHConfig(config, echList); err != nil {
-		return nil, fmt.Errorf("设置 ECH 配置失败（需要 Go 1.23+ 或支持 ECH 的版本）: %w", err)
-	}
-
-	return config, nil
-}
-
-// setECHConfig 使用反射设置 ECH 配置（ECH 是核心功能，必须成功）
-func setECHConfig(config *tls.Config, echList []byte) error {
-	configValue := reflect.ValueOf(config).Elem()
-
-	// 设置 EncryptedClientHelloConfigList（必需）
-	field1 := configValue.FieldByName("EncryptedClientHelloConfigList")
-	if !field1.IsValid() || !field1.CanSet() {
-		return fmt.Errorf("EncryptedClientHelloConfigList 字段不可用，需要 Go 1.23+ 版本")
-	}
-	field1.Set(reflect.ValueOf(echList))
-
-	// 设置 EncryptedClientHelloRejectionVerify（必需）
-	field2 := configValue.FieldByName("EncryptedClientHelloRejectionVerify")
-	if !field2.IsValid() || !field2.CanSet() {
-		return fmt.Errorf("EncryptedClientHelloRejectionVerify 字段不可用，需要 Go 1.23+ 版本")
-	}
-	rejectionFunc := func(cs tls.ConnectionState) error {
-		return errors.New("服务器拒绝 ECH")
-	}
-	field2.Set(reflect.ValueOf(rejectionFunc))
-
-	return nil
-}
-
-// queryHTTPSRecord 通过 DoH 查询 HTTPS 记录
-func queryHTTPSRecord(domain, dnsServer string) (string, error) {
-	dohURL := dnsServer
-	if !strings.HasPrefix(dohURL, "https://") && !strings.HasPrefix(dohURL, "http://") {
-		dohURL = "https://" + dohURL
-	}
-	return queryDoH(domain, dohURL)
-}
-
-// queryDoH 执行 DoH 查询（用于获取 ECH 配置）
-func queryDoH(domain, dohURL string) (string, error) {
-	u, err := url.Parse(dohURL)
-	if err != nil {
-		return "", fmt.Errorf("无效的 DoH URL: %v", err)
-	}
-
-	dnsQuery := buildDNSQuery(domain, typeHTTPS)
-	dnsBase64 := base64.RawURLEncoding.EncodeToString(dnsQuery)
-
-	q := u.Query()
-	q.Set("dns", dnsBase64)
-	u.RawQuery = q.Encode()
-
-	req, err := http.NewRequest("GET", u.String(), nil)
-	if err != nil {
-		return "", fmt.Errorf("创建请求失败: %v", err)
-	}
-	req.Header.Set("Accept", "application/dns-message")
-	req.Header.Set("Content-Type", "application/dns-message")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("DoH 请求失败: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("DoH 服务器返回错误: %d", resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("读取 DoH 响应失败: %v", err)
-	}
-
-	return parseDNSResponse(body)
-}
-
-func buildDNSQuery(domain string, qtype uint16) []byte {
-	query := make([]byte, 0, 512)
-	query = append(query, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
-	for _, label := range strings.Split(domain, ".") {
-		query = append(query, byte(len(label)))
-		query = append(query, []byte(label)...)
-	}
-	query = append(query, 0x00, byte(qtype>>8), byte(qtype), 0x00, 0x01)
-	return query
-}
-
-func parseDNSResponse(response []byte) (string, error) {
-	if len(response) < 12 {
-		return "", errors.New("响应过短")
-	}
-	ancount := binary.BigEndian.Uint16(response[6:8])
-	if ancount == 0 {
-		return "", errors.New("无应答记录")
-	}
-
-	offset := 12
-	for offset < len(response) && response[offset] != 0 {
-		offset += int(response[offset]) + 1
-	}
-	offset += 5
-
-	for i := 0; i < int(ancount); i++ {
-		if offset >= len(response) {
-			break
-		}
-		if response[offset]&0xC0 == 0xC0 {
-			offset += 2
-		} else {
-			for offset < len(response) && response[offset] != 0 {
-				offset += int(response[offset]) + 1
-			}
-			offset++
-		}
-		if offset+10 > len(response) {
-			break
-		}
-		rrType := binary.BigEndian.Uint16(response[offset : offset+2])
-		offset += 8
-		dataLen := binary.BigEndian.Uint16(response[offset : offset+2])
-		offset += 2
-		if offset+int(dataLen) > len(response) {
-			break
-		}
-		data := response[offset : offset+int(dataLen)]
-		offset += int(dataLen)
-
-		if rrType == typeHTTPS {
-			if ech := parseHTTPSRecord(data); ech != "" {
-				return ech, nil
-			}
-		}
-	}
-	return "", nil
-}
-
-func parseHTTPSRecord(data []byte) string {
-	if len(data) < 2 {
-		return ""
-	}
-	offset := 2
-	if offset < len(data) && data[offset] == 0 {
-		offset++
-	} else {
-		for offset < len(data) && data[offset] != 0 {
-			offset += int(data[offset]) + 1
-		}
-		offset++
-	}
-	for offset+4 <= len(data) {
-		key := binary.BigEndian.Uint16(data[offset : offset+2])
-		length := binary.BigEndian.Uint16(data[offset+2 : offset+4])
-		offset += 4
-		if offset+int(length) > len(data) {
-			break
-		}
-		value := data[offset : offset+int(length)]
-		offset += int(length)
-		if key == 5 {
-			return base64.StdEncoding.EncodeToString(value)
-		}
-	}
-	return ""
-}
-
-// ======================== DoH 代理支持 ========================
-
-// queryDoHForProxy 通过 ECH 转发 DNS 查询到 Cloudflare DoH
-func queryDoHForProxy(dnsQuery []byte) ([]byte, error) {
-	_, port, _, err := parseServerAddr(serverAddr)
-	if err != nil {
-		return nil, err
-	}
-
-	// 构建 DoH URL
-	dohURL := fmt.Sprintf("https://cloudflare-dns.com:%s/dns-query", port)
-
-	echBytes, err := getECHList()
-	if err != nil {
-		return nil, fmt.Errorf("获取 ECH 配置失败: %w", err)
-	}
-
-	tlsCfg, err := buildTLSConfigWithECH("cloudflare-dns.com", echBytes)
-	if err != nil {
-		return nil, fmt.Errorf("构建 TLS 配置失败: %w", err)
-	}
-
-	// 创建 HTTP 客户端
-	transport := &http.Transport{
-		TLSClientConfig: tlsCfg,
-	}
-
-	// 如果指定了 IP，使用自定义 Dialer
-	if serverIP != "" {
-		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			_, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			dialer := &net.Dialer{
-				Timeout: 10 * time.Second,
-			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(serverIP, port))
-		}
-	}
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   10 * time.Second,
-	}
-
-	// 发送 DoH 请求
-	req, err := http.NewRequest("POST", dohURL, bytes.NewReader(dnsQuery))
-	if err != nil {
-		return nil, err
-	}
-
-	req.Header.Set("Content-Type", "application/dns-message")
-	req.Header.Set("Accept", "application/dns-message")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("DoH 请求失败: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("DoH 响应错误: %d", resp.StatusCode)
-	}
-
-	return io.ReadAll(resp.Body)
 }
 
 // ======================== WebSocket 客户端 ========================
@@ -799,7 +490,212 @@ func parseServerAddr(addr string) (host, port, path string, err error) {
 	return host, port, path, nil
 }
 
+// workerCandidateIPs 服务端连接候选 IP(按优先级):
+//  1. -ip 显式指定(支持逗号分隔多个优选 IP / CIDR 段 / 域名)
+//  2. 服务端域名经加密 DoH 解析(走 direct-dns,带缓存,不经系统 DNS)
+//  3. 兜底系统解析(一次性残余泄漏,日志明示)
+const (
+	workerMaxCandidates = 4                // 单次拨号并行握手的候选上限(首个成功即中断其余)
+	wsDialTimeout       = 10 * time.Second // 单候选握手超时(含 TCP/TLS/HTTP 101)
+)
+
+// ipPool -ip 参数解析结果:字面 IP + 域名 + CIDR 优选池
+// 字面 IP / CIDR 直接参与候选;域名在每次拨号时经加密 DoH 解析(兼容旧版 -ip 传域名的用法)
+type ipPool struct {
+	literals []net.IP
+	hosts    []string
+	cidrs    []*net.IPNet
+}
+
+// preferredPoolOnce 缓存 -ip 解析结果(参数在启动后不再变化)
+var (
+	preferredPoolOnce sync.Once
+	preferredPool     *ipPool
+)
+
+func getPreferredPool() *ipPool {
+	preferredPoolOnce.Do(func() { preferredPool = parseIPPool(serverIP) })
+	return preferredPool
+}
+
+func parseIPPool(spec string) *ipPool {
+	p := &ipPool{}
+	for _, s := range strings.Split(spec, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if _, ipnet, err := net.ParseCIDR(s); err == nil {
+				p.cidrs = append(p.cidrs, ipnet)
+			} else {
+				logWarn("连接", "无效的 CIDR 段: %s", s)
+			}
+			continue
+		}
+		if ip := net.ParseIP(s); ip != nil {
+			p.literals = append(p.literals, ip)
+			continue
+		}
+		if h, ok := validHostEntry(s); ok {
+			p.hosts = append(p.hosts, h)
+		} else {
+			logWarn("连接", "无效的 IP/域名: %s", s)
+		}
+	}
+	return p
+}
+
+// validHostEntry 校验 -ip 中的域名条目(去空格/尾点;必须是含点的合法主机名,不带端口)
+func validHostEntry(s string) (string, bool) {
+	s = strings.TrimSpace(strings.TrimSuffix(s, "."))
+	if s == "" || len(s) > 253 || strings.ContainsAny(s, " \t/\\?#@[]:") {
+		return "", false
+	}
+	labels := strings.Split(s, ".")
+	if len(labels) < 2 {
+		return "", false
+	}
+	for _, l := range labels {
+		if l == "" || len(l) > 63 {
+			return "", false
+		}
+	}
+	return s, true
+}
+
+// resolveHostIPs 解析 -ip 中的域名:优先加密 DoH(不经系统 DNS),失败回退系统 DNS 并提示
+func (p *ipPool) resolveHostIPs(limit int) []net.IP {
+	var out []net.IP
+	for _, h := range p.hosts {
+		if len(out) >= limit {
+			break
+		}
+		var ips []net.IP
+		if resolver != nil {
+			if r, err := resolver.ResolveFor(h, groupDirect); err == nil {
+				ips = r
+			} else {
+				logWarn("DNS", "-ip 域名 %s 经加密 DoH 解析失败: %v", h, err)
+			}
+		}
+		if len(ips) == 0 {
+			if sys, err := net.LookupIP(h); err == nil && len(sys) > 0 {
+				logWarn("DNS", "-ip 域名 %s 回退系统 DNS 解析(一次性;建议配置字面 IP 的 -direct-dns)", h)
+				ips = sys
+			}
+		}
+		out = append(out, ips...)
+	}
+	return out
+}
+
+// appendUniqueIP 去重追加
+func appendUniqueIP(dst []net.IP, ip net.IP) []net.IP {
+	for _, e := range dst {
+		if e.Equal(ip) {
+			return dst
+		}
+	}
+	return append(dst, ip)
+}
+
+// candidates 生成候选列表:字面 IP → -ip 域名解析结果 → 各 CIDR 轮询随机补齐(上限 limit)
+func (p *ipPool) candidates(limit int) []net.IP {
+	out := make([]net.IP, 0, limit)
+	for _, ip := range p.literals {
+		if len(out) >= limit {
+			break
+		}
+		out = appendUniqueIP(out, ip)
+	}
+	if len(out) < limit && len(p.hosts) > 0 {
+		for _, ip := range p.resolveHostIPs(limit - len(out)) {
+			if len(out) >= limit {
+				break
+			}
+			out = appendUniqueIP(out, ip)
+		}
+	}
+	for len(out) < limit {
+		before := len(out)
+		for _, ipnet := range p.cidrs {
+			if len(out) >= limit {
+				break
+			}
+			if ip := randomIPFromIPNet(ipnet); ip != nil {
+				out = appendUniqueIP(out, ip)
+			}
+		}
+		if len(out) == before {
+			break // 所有 CIDR 都无法生成,防死循环
+		}
+	}
+	return out
+}
+
+// randomIPFromIPNet 在 CIDR 网段内随机取一个主机 IP(排除网络/广播地址)
+func randomIPFromIPNet(ipnet *net.IPNet) net.IP {
+	if v4 := ipnet.IP.To4(); v4 != nil && len(ipnet.Mask) == 4 {
+		start := binary.BigEndian.Uint32(v4)
+		m := binary.BigEndian.Uint32(ipnet.Mask)
+		end := start | ^m
+		lo, hi := start, end
+		if hi-lo > 2 {
+			lo++
+			hi--
+		}
+		u := lo + uint32(rand.Int64N(int64(hi-lo+1)))
+		return net.IPv4(byte(u>>24), byte(u>>16), byte(u>>8), byte(u)).To4()
+	}
+	// IPv6:按掩码随机化主机位
+	ip16 := ipnet.IP.To16()
+	if ip16 == nil || len(ipnet.Mask) != 16 {
+		return nil
+	}
+	out := make(net.IP, 16)
+	for i := 0; i < 16; i++ {
+		out[i] = (ip16[i] & ipnet.Mask[i]) | (byte(rand.IntN(256)) & ^ipnet.Mask[i])
+	}
+	return out
+}
+
+// workerCandidateIPs 服务端连接候选 IP(按优先级):
+//  1. -ip 优选池(逗号分隔:字面 IP / CIDR 段 / 域名;域名经加密 DoH 解析后参与竞速)
+//  2. 服务端域名经加密 DoH 解析(走 direct-dns,带缓存,不经系统 DNS)
+//  3. 兜底系统解析(一次性残余泄漏,日志明示)
+func workerCandidateIPs(host string) []net.IP {
+	if ip := net.ParseIP(host); ip != nil {
+		return []net.IP{ip}
+	}
+	if strings.TrimSpace(serverIP) != "" {
+		if ips := getPreferredPool().candidates(workerMaxCandidates); len(ips) > 0 {
+			return ips
+		}
+		logWarn("连接", "-ip 未产生可用候选 IP,回退解析服务端域名: %s", host)
+	}
+	if resolver != nil {
+		if r, err := resolver.ResolveFor(host, groupDirect); err == nil && len(r) > 0 {
+			return r
+		} else if err != nil {
+			logWarn("DNS", "服务端域名经加密 DoH 解析失败: %v", err)
+		}
+	}
+	if r, err := net.LookupIP(host); err == nil && len(r) > 0 {
+		logWarn("DNS", "服务端域名回退系统 DNS 解析(一次性;建议配置字面 IP 的 -direct-dns)")
+		return r
+	}
+	return nil
+}
+
+// dialWebSocketWithECH 建立到 Worker 的 WebSocket 连接:
+// 多候选 IP 并行竞速(首个成功立即中断其余),失败换轮重试;ECH 相关失败顺带触发配置刷新。
+// 候选数与重试次数按部署类型收敛:Worker=4 候选/2 轮,DO=1 候选/1 轮,未知=1 候选/2 轮。
 func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
+	if quotaBlocked() {
+		return nil, quotaError()
+	}
+
 	host, port, path, err := parseServerAddr(serverAddr)
 	if err != nil {
 		return nil, err
@@ -807,57 +703,194 @@ func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
 
 	wsURL := fmt.Sprintf("wss://%s:%s%s", host, port, path)
 
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		echBytes, echErr := getECHList()
-		if echErr != nil {
-			if attempt < maxRetries {
-				refreshECH()
-				continue
-			}
-			return nil, echErr
+	maxCand := workerMaxCandidates
+	switch getServerMode() {
+	case modeWorker:
+	case modeDO:
+		maxCand = 1
+		if maxRetries > 1 {
+			maxRetries = 1
 		}
-
-		tlsCfg, tlsErr := buildTLSConfigWithECH(host, echBytes)
-		if tlsErr != nil {
-			return nil, tlsErr
+	default:
+		maxCand = 1
+		if maxRetries > 2 {
+			maxRetries = 2
 		}
-
-		dialer := websocket.Dialer{
-			TLSClientConfig: tlsCfg,
-			Subprotocols: func() []string {
-				if token == "" {
-					return nil
-				}
-				return []string{token}
-			}(),
-			HandshakeTimeout: 10 * time.Second,
-		}
-
-		if serverIP != "" {
-			dialer.NetDial = func(network, address string) (net.Conn, error) {
-				_, port, err := net.SplitHostPort(address)
-				if err != nil {
-					return nil, err
-				}
-				return net.DialTimeout(network, net.JoinHostPort(serverIP, port), 10*time.Second)
-			}
-		}
-
-		wsConn, _, dialErr := dialer.Dial(wsURL, nil)
-		if dialErr != nil {
-			if strings.Contains(dialErr.Error(), "ECH") && attempt < maxRetries {
-				log.Printf("[ECH] 连接失败，尝试刷新配置 (%d/%d)", attempt, maxRetries)
-				refreshECH()
-				time.Sleep(time.Second)
-				continue
-			}
-			return nil, dialErr
-		}
-
-		return wsConn, nil
 	}
 
-	return nil, errors.New("连接失败，已达最大重试次数")
+	var lastErr error
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		if attempt > 1 {
+			time.Sleep(time.Duration(attempt-1) * time.Second)
+		}
+
+		candidates := workerCandidateIPs(host)
+		if len(candidates) > maxCand {
+			candidates = candidates[:maxCand]
+		}
+
+		var (
+			wsConn  *websocket.Conn
+			dialErr error
+		)
+		if len(candidates) == 0 {
+			// 完全无候选:交由 gorilla 自行解析拨号(旧行为兜底)
+			wsConn, dialErr = dialWSToIP(context.Background(), wsURL, host, "", port)
+		} else {
+			wsConn, dialErr = dialWSRacing(wsURL, host, port, candidates)
+		}
+		if dialErr == nil {
+			return wsConn, nil
+		}
+		lastErr = dialErr
+
+		// 额度耗尽:立即熔断,不再重拨(避免越试越少,也避免无限 500)
+		if isQuotaError(dialErr) {
+			setServerMode(modeDO)
+			blockQuota()
+			return nil, quotaError()
+		}
+
+		if strings.Contains(dialErr.Error(), "ECH") {
+			logWarn("ECH", "连接失败,刷新配置后重试 (%d/%d): %v", attempt, maxRetries, dialErr)
+			echMgr.refreshBlocking()
+		} else {
+			logRateLimited(levelWarn, dialFailLimiter, "dial", 30*time.Second,
+				"连接", "连接失败(%d/%d): %v", attempt, maxRetries, dialErr)
+		}
+	}
+	return nil, fmt.Errorf("连接失败,已达最大重试次数: %w", lastErr)
+}
+
+// takeWSForTunnel 优先从预建池取已握手连接(零握手延迟);池空/未启用则现拨
+func takeWSForTunnel() (*websocket.Conn, bool, error) {
+	if p := globalWSPool.Load(); p != nil {
+		if c := p.take(); c != nil {
+			return c, true, nil
+		}
+	}
+	retries := 2
+	if getServerMode() != modeWorker {
+		retries = 1
+	}
+	ws, err := dialWebSocketWithECH(retries)
+	return ws, false, err
+}
+
+// dialWSRacing 并行向多个候选 IP 发起 WebSocket+TLS 握手,首个成功立即返回并中断其余候选。
+// 被取消的候选由各自的 ctx watcher 关闭底层连接;已成功的落选连接由 drain 协程关闭。
+func dialWSRacing(wsURL, host, port string, ips []net.IP) (*websocket.Conn, error) {
+	type result struct {
+		idx  int
+		conn *websocket.Conn
+		err  error
+	}
+	ch := make(chan result, len(ips))
+	cancels := make([]context.CancelFunc, len(ips))
+	for i, ip := range ips {
+		ctx, cancel := context.WithTimeout(context.Background(), wsDialTimeout)
+		cancels[i] = cancel
+		go func(idx int, ip net.IP, ctx context.Context) {
+			conn, err := dialWSToIP(ctx, wsURL, host, ip.String(), port)
+			ch <- result{idx: idx, conn: conn, err: err}
+		}(i, ip, ctx)
+	}
+
+	var firstErr, handshakeErr error
+	for i := 0; i < len(ips); i++ {
+		r := <-ch
+		if r.err != nil {
+			cancels[r.idx]()
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			// 优先返回带 HTTP 状态码的握手错误(比连接超时更有诊断价值)
+			if handshakeErr == nil && strings.Contains(r.err.Error(), "WS 握手失败") {
+				handshakeErr = r.err
+			}
+			continue
+		}
+		// 首个成功:中断其余候选,并后台收尾(关闭迟到的成功连接)
+		for j, cancel := range cancels {
+			if j != r.idx {
+				cancel()
+			}
+		}
+		cancels[r.idx]()
+		go func(remaining int) {
+			for k := 0; k < remaining; k++ {
+				if rr := <-ch; rr.conn != nil {
+					rr.conn.Close()
+				}
+			}
+		}(len(ips) - i - 1)
+		return r.conn, nil
+	}
+	if handshakeErr != nil {
+		return nil, handshakeErr
+	}
+	return nil, firstErr
+}
+
+// dialWSToIP 向单个 IP(或交由系统解析)发起 WebSocket 拨号。
+// ctx 取消时会关闭底层连接,确保竞速落选者不会拖到握手超时。
+func dialWSToIP(ctx context.Context, wsURL, host, dialIP, port string) (*websocket.Conn, error) {
+	dialer := websocket.Dialer{
+		TLSClientConfig: echMgr.tlsConfigFor(host),
+		// 32KB 读写缓冲:减少大流量时的读写次数(默认 4KB)
+		ReadBufferSize:  32768,
+		WriteBufferSize: 32768,
+		Subprotocols: func() []string {
+			if token == "" {
+				return nil
+			}
+			return []string{token}
+		}(),
+		HandshakeTimeout: wsDialTimeout,
+	}
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	dialer.NetDialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+		target := address
+		if dialIP != "" {
+			_, p, err := net.SplitHostPort(address)
+			if err != nil {
+				return nil, err
+			}
+			target = net.JoinHostPort(dialIP, p)
+		}
+		d := &net.Dialer{Timeout: wsDialTimeout}
+		conn, err := d.DialContext(dialCtx, network, target)
+		if err != nil {
+			return nil, err
+		}
+		// ctx 取消(落选)时关闭底层连接,连 HTTP 101 读取阶段也能立即中断
+		go func() {
+			select {
+			case <-ctx.Done():
+				conn.Close()
+			case <-stopWatch:
+			}
+		}()
+		return conn, nil
+	}
+
+	wsConn, resp, err := dialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		// gorilla 在非 101 响应时返回 ErrBadHandshake,并带回 HTTP 响应;
+		// 保留状态码与错误 body,避免只剩一句 "websocket: bad handshake"。
+		if resp != nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			resp.Body.Close()
+			return nil, fmt.Errorf("WS 握手失败: HTTP %d %s: %s", resp.StatusCode, resp.Status, strings.TrimSpace(string(body)))
+		}
+		return nil, err
+	}
+	if resp != nil {
+		noteServerModeHeaders(resp.Header)
+	}
+	return wsConn, nil
 }
 
 // ======================== 统一代理服务器 ========================
@@ -865,20 +898,21 @@ func dialWebSocketWithECH(maxRetries int) (*websocket.Conn, error) {
 func runProxyServer(addr string) {
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Fatalf("[代理] 监听失败: %v", err)
+		logError("代理", "监听失败: %v", err)
+		os.Exit(1)
 	}
 	defer listener.Close()
 
-	log.Printf("[代理] 服务器启动: %s (支持 SOCKS5 和 HTTP)", addr)
-	log.Printf("[代理] 后端服务器: %s", serverAddr)
+	logInfo("代理", "服务器启动: %s (支持 SOCKS5 和 HTTP)", addr)
+	logInfo("代理", "后端服务器: %s", serverAddr)
 	if serverIP != "" {
-		log.Printf("[代理] 使用固定 IP: %s", serverIP)
+		logInfo("代理", "使用优选 IP/域名: %s", serverIP)
 	}
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			log.Printf("[代理] 接受连接失败: %v", err)
+			logRateLimited(levelWarn, dialFailLimiter, "accept", 30*time.Second, "代理", "接受连接失败: %v", err)
 			continue
 		}
 
@@ -910,7 +944,7 @@ func handleConnection(conn net.Conn) {
 		// HTTP 协议 (CONNECT, GET, POST, HEAD, DELETE, OPTIONS, TRACE, PUT, PATCH)
 		handleHTTP(conn, clientAddr, firstByte)
 	default:
-		log.Printf("[代理] %s 未知协议: 0x%02x", clientAddr, firstByte)
+		logDebug("代理", "%s 未知协议: 0x%02x", clientAddr, firstByte)
 	}
 }
 
@@ -919,7 +953,7 @@ func handleConnection(conn net.Conn) {
 func handleSOCKS5(conn net.Conn, clientAddr string, firstByte byte) {
 	// 验证版本
 	if firstByte != 0x05 {
-		log.Printf("[SOCKS5] %s 版本错误: 0x%02x", clientAddr, firstByte)
+		logDebug("SOCKS5", "%s 版本错误: 0x%02x", clientAddr, firstByte)
 		return
 	}
 
@@ -1001,11 +1035,11 @@ func handleSOCKS5(conn net.Conn, clientAddr string, firstByte byte) {
 			target = fmt.Sprintf("%s:%d", host, port)
 		}
 
-		log.Printf("[SOCKS5] %s -> %s", clientAddr, target)
+		logDebug("SOCKS5", "%s -> %s", clientAddr, target)
 
 		if err := handleTunnel(conn, target, clientAddr, modeSOCKS5, ""); err != nil {
 			if !isNormalCloseError(err) {
-				log.Printf("[SOCKS5] %s 代理失败: %v", clientAddr, err)
+				logDebug("SOCKS5", "%s 代理失败: %v", clientAddr, err)
 			}
 		}
 
@@ -1022,14 +1056,14 @@ func handleUDPAssociate(tcpConn net.Conn, clientAddr string) {
 	// 创建 UDP 监听器
 	udpAddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
 	if err != nil {
-		log.Printf("[UDP] %s 解析地址失败: %v", clientAddr, err)
+		logWarn("UDP", "%s 解析地址失败: %v", clientAddr, err)
 		tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
 		return
 	}
 
 	udpConn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
-		log.Printf("[UDP] %s 监听失败: %v", clientAddr, err)
+		logWarn("UDP", "%s 监听失败: %v", clientAddr, err)
 		tcpConn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
 		return
 	}
@@ -1038,7 +1072,7 @@ func handleUDPAssociate(tcpConn net.Conn, clientAddr string) {
 	localAddr := udpConn.LocalAddr().(*net.UDPAddr)
 	port := localAddr.Port
 
-	log.Printf("[UDP] %s UDP ASSOCIATE 监听端口: %d", clientAddr, port)
+	logDebug("UDP", "%s UDP ASSOCIATE 监听端口: %d", clientAddr, port)
 
 	// 发送成功响应
 	response := []byte{0x05, 0x00, 0x00, 0x01}
@@ -1054,13 +1088,15 @@ func handleUDPAssociate(tcpConn net.Conn, clientAddr string) {
 	stopChan := make(chan struct{})
 	go handleUDPRelay(udpConn, clientAddr, stopChan)
 
-	// 保持 TCP 连接，直到客户端关闭
+	// 保持 TCP 连接,直到客户端关闭(SOCKS5 语义:UDP 关联随控制连接存活;
+	// 清除协议探测阶段的 30s deadline,避免 UDP 中继被定时强杀)
+	tcpConn.SetDeadline(time.Time{})
 	buf := make([]byte, 1)
 	tcpConn.Read(buf)
 
 	close(stopChan)
 	udpConn.Close()
-	log.Printf("[UDP] %s UDP ASSOCIATE 连接关闭", clientAddr)
+	logDebug("UDP", "%s UDP ASSOCIATE 连接关闭", clientAddr)
 }
 
 func handleUDPRelay(udpConn *net.UDPConn, clientAddr string, stopChan chan struct{}) {
@@ -1140,22 +1176,26 @@ func handleUDPRelay(udpConn *net.UDPConn, clientAddr string, stopChan chan struc
 		udpData := data[headerLen:]
 		target := fmt.Sprintf("%s:%d", dstHost, dstPort)
 
-		// 检查是否是 DNS 查询（端口 53）
+		// 检查是否是 DNS 查询(端口 53)
 		if dstPort == 53 {
-			log.Printf("[UDP-DNS] %s -> %s (DoH 查询)", clientAddr, target)
+			logDebug("UDP", "%s -> %s (DoH 查询)", clientAddr, target)
 			go handleDNSQuery(udpConn, addr, udpData, data[:headerLen])
 		} else {
-			log.Printf("[UDP] %s -> %s (暂不支持非 DNS UDP)", clientAddr, target)
+			logDebug("UDP", "%s -> %s (暂不支持非 DNS UDP)", clientAddr, target)
 			// 这里可以扩展支持其他 UDP 流量
 		}
 	}
 }
 
+// handleDNSQuery UDP DNS 中继:经 Worker 隧道 DoH 在出口侧解析(防泄漏)
 func handleDNSQuery(udpConn *net.UDPConn, clientAddr *net.UDPAddr, dnsQuery []byte, socks5Header []byte) {
-	// 通过 DoH 查询（使用重命名后的函数）
-	dnsResponse, err := queryDoHForProxy(dnsQuery)
+	if tunnelDns == nil {
+		logWarn("UDP", "隧道 DoH 客户端未初始化")
+		return
+	}
+	dnsResponse, err := tunnelDns.exchange(dnsQuery)
 	if err != nil {
-		log.Printf("[UDP-DNS] DoH 查询失败: %v", err)
+		logDebug("UDP", "DoH 查询失败: %v", err)
 		return
 	}
 
@@ -1167,11 +1207,11 @@ func handleDNSQuery(udpConn *net.UDPConn, clientAddr *net.UDPAddr, dnsQuery []by
 	// 发送响应
 	_, err = udpConn.WriteToUDP(response, clientAddr)
 	if err != nil {
-		log.Printf("[UDP-DNS] 发送响应失败: %v", err)
+		logDebug("UDP", "发送响应失败: %v", err)
 		return
 	}
 
-	log.Printf("[UDP-DNS] DoH 查询成功，响应 %d 字节", len(dnsResponse))
+	logDebug("UDP", "DoH 查询成功,响应 %d 字节", len(dnsResponse))
 }
 
 // ======================== HTTP 处理 ========================
@@ -1221,16 +1261,16 @@ func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
 	switch method {
 	case "CONNECT":
 		// HTTPS 隧道代理 - 需要发送 200 响应
-		log.Printf("[HTTP-CONNECT] %s -> %s", clientAddr, requestURL)
+		logDebug("HTTP", "%s -> %s", clientAddr, requestURL)
 		if err := handleTunnel(conn, requestURL, clientAddr, modeHTTPConnect, ""); err != nil {
 			if !isNormalCloseError(err) {
-				log.Printf("[HTTP-CONNECT] %s 代理失败: %v", clientAddr, err)
+				logDebug("HTTP", "%s 代理失败: %v", clientAddr, err)
 			}
 		}
 
 	case "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH", "TRACE":
-		// HTTP 代理 - 直接转发，不发送 200 响应
-		log.Printf("[HTTP-%s] %s -> %s", method, clientAddr, requestURL)
+		// HTTP 代理 - 直接转发,不发送 200 响应
+		logDebug("HTTP", "%s %s -> %s", method, clientAddr, requestURL)
 
 		var target string
 		var path string
@@ -1247,7 +1287,7 @@ func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
 				path = "/"
 			}
 		} else {
-			// 相对路径，从 Host header 获取
+			// 相对路径,从 Host header 获取
 			target = headers["host"]
 			path = requestURL
 		}
@@ -1262,11 +1302,11 @@ func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
 			target += ":80"
 		}
 
-		// 重构 HTTP 请求（去掉完整 URL，使用相对路径）
+		// 重构 HTTP 请求(去掉完整 URL,使用相对路径)
 		var requestBuilder strings.Builder
 		requestBuilder.WriteString(fmt.Sprintf("%s %s %s\r\n", method, path, httpVersion))
 
-		// 写入 headers（过滤掉 Proxy-Connection）
+		// 写入 headers(过滤掉 Proxy-Connection)
 		for _, line := range headerLines {
 			key := strings.Split(line, ":")[0]
 			keyLower := strings.ToLower(strings.TrimSpace(key))
@@ -1277,7 +1317,7 @@ func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
 		}
 		requestBuilder.WriteString("\r\n")
 
-		// 如果有请求体，需要读取并附加
+		// 如果有请求体,需要读取并附加
 		if contentLength := headers["content-length"]; contentLength != "" {
 			var length int
 			fmt.Sscanf(contentLength, "%d", &length)
@@ -1291,15 +1331,15 @@ func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
 
 		firstFrame := requestBuilder.String()
 
-		// 使用 modeHTTPProxy 模式（不发送 200 响应）
+		// 使用 modeHTTPProxy 模式(不发送 200 响应)
 		if err := handleTunnel(conn, target, clientAddr, modeHTTPProxy, firstFrame); err != nil {
 			if !isNormalCloseError(err) {
-				log.Printf("[HTTP-%s] %s 代理失败: %v", method, clientAddr, err)
+				logDebug("HTTP", "%s %s 代理失败: %v", method, clientAddr, err)
 			}
 		}
 
 	default:
-		log.Printf("[HTTP] %s 不支持的方法: %s", clientAddr, method)
+		logWarn("HTTP", "%s 不支持的方法: %s", clientAddr, method)
 		conn.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\n\r\n"))
 	}
 }
@@ -1310,8 +1350,56 @@ func handleHTTP(conn net.Conn, clientAddr string, firstByte byte) {
 const (
 	modeSOCKS5      = 1 // SOCKS5 代理
 	modeHTTPConnect = 2 // HTTP CONNECT 隧道
-	modeHTTPProxy   = 3 // HTTP 普通代理（GET/POST等）
+	modeHTTPProxy   = 3 // HTTP 普通代理(GET/POST等)
 )
+
+// tunnelPendingCap CONNECT 确立前应用数据缓冲上限(TLS ClientHello 等首包远小于此)
+const tunnelPendingCap = 64 << 10
+
+// tunnelPipe 流水线隧道状态:CONNECT 提前应答阶段缓冲应用数据,
+// CONNECTED 后转直通;未确立时可透明重拨+重放缓冲数据。
+type tunnelPipe struct {
+	conn    net.Conn
+	mu      sync.Mutex
+	ws      *websocket.Conn
+	est     bool   // 已收到 CONNECTED,进入直通
+	pending []byte // 确立前收到的应用数据
+	closed  bool   // 隧道已判定结束(各协程快速失败)
+}
+
+func (st *tunnelPipe) isEst() bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.est
+}
+
+// sendClientData 应用数据入口:确立前入缓冲,确立后直写 ws
+func (st *tunnelPipe) sendClientData(data []byte) error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.closed {
+		return errors.New("隧道已关闭")
+	}
+	if !st.est {
+		if len(st.pending)+len(data) > tunnelPendingCap {
+			return fmt.Errorf("CONNECT 确立前应用数据超过缓冲上限 %d 字节", tunnelPendingCap)
+		}
+		st.pending = append(st.pending, data...)
+		return nil
+	}
+	return st.ws.WriteMessage(websocket.BinaryMessage, data)
+}
+
+// markEstLocked 置为确立并冲刷缓冲数据到 ws(调用方需持锁)
+func (st *tunnelPipe) markEstLocked() error {
+	st.est = true
+	pending := st.pending
+	st.pending = nil
+	if len(pending) == 0 {
+		return nil
+	}
+	return st.ws.WriteMessage(websocket.BinaryMessage, pending)
+}
 
 func handleTunnel(conn net.Conn, target, clientAddr string, mode int, firstFrame string) error {
 	// 解析目标地址
@@ -1320,150 +1408,253 @@ func handleTunnel(conn net.Conn, target, clientAddr string, mode int, firstFrame
 		targetHost = target
 	}
 
-	// 检查是否应该绕过代理（直连）
-	if shouldBypassProxy(targetHost) {
-		log.Printf("[分流] %s -> %s (直连，绕过代理)", clientAddr, target)
+	// 分流判定:REJECT / DIRECT / PROXY
+	action, isAd := routeDecisionEx(targetHost)
+	switch action {
+	case actionReject:
+		if isAd {
+			logAdBlocked(targetHost)
+		} else {
+			logInfo("拦截", "%s -> %s", clientAddr, target)
+		}
+		sendErrorResponse(conn, mode)
+		return fmt.Errorf("目标被规则拒绝: %s", targetHost)
+
+	case actionDirect:
+		logDebug("分流", "%s -> %s (直连)", clientAddr, target)
 		return handleDirectConnection(conn, target, clientAddr, mode, firstFrame)
 	}
 
-	// 走代理
-	log.Printf("[分流] %s -> %s (通过代理)", clientAddr, target)
-	wsConn, err := dialWebSocketWithECH(2)
+	logDebug("分流", "%s -> %s (代理)", clientAddr, target)
+	wsConn, fromPool, err := takeWSForTunnel()
 	if err != nil {
 		sendErrorResponse(conn, mode)
 		return err
 	}
-	defer wsConn.Close()
 
-	var mu sync.Mutex
+	st := &tunnelPipe{conn: conn, ws: wsConn}
 
-	// 保活
+	// 保活(写操作持锁,与重拨换连接互斥)
 	stopPing := make(chan bool)
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ticker.C:
-				mu.Lock()
-				wsConn.WriteMessage(websocket.PingMessage, nil)
-				mu.Unlock()
 			case <-stopPing:
 				return
+			case <-ticker.C:
+				st.mu.Lock()
+				st.ws.WriteMessage(websocket.PingMessage, nil)
+				st.mu.Unlock()
 			}
 		}
 	}()
 	defer close(stopPing)
 
+	// 总关闭:退出时关闭当前连接(重拨后关的是新连接,与 ping 的访问互斥)
+	defer func() {
+		st.mu.Lock()
+		c := st.ws
+		st.mu.Unlock()
+		c.Close()
+	}()
+
 	conn.SetDeadline(time.Time{})
 
-	// 如果没有预设的 firstFrame，尝试读取第一帧数据（仅 SOCKS5）
-	if firstFrame == "" && mode == modeSOCKS5 {
-		_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		buffer := make([]byte, 32768)
-		n, _ := conn.Read(buffer)
-		_ = conn.SetReadDeadline(time.Time{})
-		if n > 0 {
-			firstFrame = string(buffer[:n])
+	connectMsg := fmt.Sprintf("CONNECT:%s|%s", target, firstFrame)
+
+	// 发送 CONNECT;失败且来自预建池时透明重拨一次(此时尚未应答应用,换连接无感)
+	st.mu.Lock()
+	werr := st.ws.WriteMessage(websocket.TextMessage, []byte(connectMsg))
+	st.mu.Unlock()
+	if werr != nil && fromPool {
+		logRateLimited(levelInfo, redialLimiter, "pool-stale", 30*time.Second, "重拨", "预建连接已失效,重新拨号: %v", werr)
+		if nw, derr := dialWebSocketWithECH(2); derr == nil {
+			st.mu.Lock()
+			old := st.ws
+			st.ws = nw
+			st.mu.Unlock()
+			old.Close()
+			st.mu.Lock()
+			werr = st.ws.WriteMessage(websocket.TextMessage, []byte(connectMsg))
+			st.mu.Unlock()
 		}
 	}
-
-	// 发送连接请求
-	connectMsg := fmt.Sprintf("CONNECT:%s|%s", target, firstFrame)
-	mu.Lock()
-	err = wsConn.WriteMessage(websocket.TextMessage, []byte(connectMsg))
-	mu.Unlock()
-	if err != nil {
+	if werr != nil {
 		sendErrorResponse(conn, mode)
-		return err
+		return werr
 	}
+	st.mu.Lock()
+	cur := st.ws
+	st.mu.Unlock()
+	_ = cur.SetReadDeadline(time.Now().Add(10 * time.Second)) // CONNECTED 等待窗口
 
-	// 等待响应
-	_, msg, err := wsConn.ReadMessage()
-	if err != nil {
-		sendErrorResponse(conn, mode)
-		return err
-	}
-
-	response := string(msg)
-	if strings.HasPrefix(response, "ERROR:") {
-		sendErrorResponse(conn, mode)
-		return errors.New(response)
-	}
-	if response != "CONNECTED" {
-		sendErrorResponse(conn, mode)
-		return fmt.Errorf("意外响应: %s", response)
-	}
-
-	// 发送成功响应（根据模式不同而不同）
+	// CONNECT 提前应答(流水线):CONNECT 已入队即回 200,省去等待确立的 1 个 RTT。
+	// 应用数据(TLS ClientHello 等)在确立前缓冲,CONNECTED 后立即发往 worker;
+	// Worker 端 WS 消息按序串行处理,数据帧在 CONNECT 完成后投递,协议语义不变。
+	// 确立失败时应用看到连接关闭自动重试;未确立可透明重拨一次并重放缓冲数据。
 	if err := sendSuccessResponse(conn, mode); err != nil {
 		return err
 	}
 
-	log.Printf("[代理] %s 已连接: %s", clientAddr, target)
-
-	// 双向转发
 	done := make(chan bool, 2)
+	estCh := make(chan error, 4)
 
-	// Client -> Server
+	// 隧道 -> 应用:控制帧(CONNECTED/ERROR/CLOSE)与数据帧;确立前失败触发重拨
+	serverReader := func(ws *websocket.Conn) {
+		for {
+			mt, msg, err := ws.ReadMessage()
+			if err != nil {
+				if st.isEst() {
+					done <- true
+				} else {
+					select {
+					case estCh <- err:
+					default:
+					}
+				}
+				return
+			}
+			if mt == websocket.TextMessage {
+				s := string(msg)
+				switch {
+				case s == "CONNECTED":
+					st.mu.Lock()
+					ferr := st.markEstLocked()
+					st.mu.Unlock()
+					if ferr != nil {
+						st.mu.Lock()
+						st.closed = true
+						st.mu.Unlock()
+						done <- true
+						return
+					}
+					_ = ws.SetReadDeadline(time.Time{}) // 确立后不限时
+					select {
+					case estCh <- nil:
+					default:
+					}
+				case strings.HasPrefix(s, "ERROR:"):
+					if isQuotaError(errors.New(s)) {
+						setServerMode(modeDO)
+						blockQuota()
+					}
+					st.mu.Lock()
+					st.closed = true
+					st.mu.Unlock()
+					done <- true
+					return
+				case s == "CLOSE":
+					st.mu.Lock()
+					st.closed = true
+					st.mu.Unlock()
+					done <- true
+					return
+				default:
+					logDebug("连接", "%s 隧道未知文本帧: %q", clientAddr, s)
+				}
+				continue
+			}
+			// 数据帧(按 WS 顺序只在 CONNECTED 之后到达)
+			if _, err := conn.Write(msg); err != nil {
+				st.mu.Lock()
+				st.closed = true
+				st.mu.Unlock()
+				done <- true
+				return
+			}
+		}
+	}
+	go serverReader(cur)
+
+	// 应用 -> 隧道:确立前缓冲,确立后直写
 	go func() {
 		buf := make([]byte, 32768)
 		for {
 			n, err := conn.Read(buf)
 			if err != nil {
-				mu.Lock()
-				wsConn.WriteMessage(websocket.TextMessage, []byte("CLOSE"))
-				mu.Unlock()
+				st.mu.Lock()
+				st.closed = true
+				ws := st.ws
+				st.mu.Unlock()
+				ws.WriteMessage(websocket.TextMessage, []byte("CLOSE"))
 				done <- true
 				return
 			}
-
-			mu.Lock()
-			err = wsConn.WriteMessage(websocket.BinaryMessage, buf[:n])
-			mu.Unlock()
-			if err != nil {
-				done <- true
-				return
-			}
-		}
-	}()
-
-	// Server -> Client
-	go func() {
-		for {
-			mt, msg, err := wsConn.ReadMessage()
-			if err != nil {
-				done <- true
-				return
-			}
-
-			if mt == websocket.TextMessage {
-				if string(msg) == "CLOSE" {
-					done <- true
-					return
-				}
-			}
-
-			if _, err := conn.Write(msg); err != nil {
+			if err := st.sendClientData(buf[:n]); err != nil {
 				done <- true
 				return
 			}
 		}
 	}()
+
+	// 等待确立(最多一次透明重拨+重放)或隧道结束
+	established := false
+	recovered := false
+	for !established {
+		select {
+		case <-done:
+			return nil
+		case e := <-estCh:
+			if e == nil {
+				established = true
+				break
+			}
+			giveUp := func(cause error) error {
+				st.mu.Lock()
+				st.closed = true
+				ws := st.ws
+				st.mu.Unlock()
+				ws.Close()
+				return cause
+			}
+			if recovered {
+				return giveUp(fmt.Errorf("CONNECT 未确立(重拨后仍失败): %v", e))
+			}
+			recovered = true
+			logRateLimited(levelWarn, redialLimiter, "tunnel-redial", 30*time.Second,
+				"重拨", "CONNECT 未确立,重拨重试: %v", e)
+			nw, derr := dialWebSocketWithECH(2)
+			if derr != nil {
+				return giveUp(derr)
+			}
+			st.mu.Lock()
+			old := st.ws
+			st.ws = nw
+			st.mu.Unlock()
+			old.Close()
+			_ = nw.SetReadDeadline(time.Now().Add(10 * time.Second))
+			st.mu.Lock()
+			werr := st.ws.WriteMessage(websocket.TextMessage, []byte(connectMsg))
+			st.mu.Unlock()
+			if werr != nil {
+				st.mu.Lock()
+				st.closed = true
+				st.mu.Unlock()
+				nw.Close()
+				return werr
+			}
+			go serverReader(nw)
+		}
+	}
+
+	logDebug("连接", "%s 已连接: %s", clientAddr, target)
 
 	<-done
-	log.Printf("[代理] %s 已断开: %s", clientAddr, target)
+	logDebug("连接", "%s 已断开: %s", clientAddr, target)
 	return nil
 }
 
 // ======================== 直连处理 ========================
 
-// handleDirectConnection 处理直连（绕过代理）
+// handleDirectConnection 处理直连(规则判定 DIRECT)。
+// 防泄漏:目标只经加密 DoH 解析(fail-closed,绝不回退系统 DNS),多 IP 并行竞速拨号。
 func handleDirectConnection(conn net.Conn, target, clientAddr string, mode int, firstFrame string) error {
 	// 解析目标地址
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
-		// 如果没有端口，根据模式添加默认端口
+		// 如果没有端口,根据模式添加默认端口
 		host = target
 		if mode == modeHTTPConnect || mode == modeHTTPProxy {
 			port = "443"
@@ -1473,8 +1664,17 @@ func handleDirectConnection(conn net.Conn, target, clientAddr string, mode int, 
 		target = net.JoinHostPort(host, port)
 	}
 
-	// 直接连接到目标
-	targetConn, err := net.DialTimeout("tcp", target, 10*time.Second)
+	ips, err := resolveHostIPs(host)
+	if err != nil || len(ips) == 0 {
+		sendErrorResponse(conn, mode)
+		if err == nil {
+			err = errors.New("解析结果为空")
+		}
+		logRateLimited(levelWarn, dnsFailLimiter, "direct-dns", 30*time.Second, "直连", "%s 解析失败(拒绝连接): %s: %v", clientAddr, host, err)
+		return err
+	}
+
+	targetConn, err := dialIPRacing(ips, port)
 	if err != nil {
 		sendErrorResponse(conn, mode)
 		return fmt.Errorf("直连失败: %w", err)
@@ -1486,7 +1686,11 @@ func handleDirectConnection(conn net.Conn, target, clientAddr string, mode int, 
 		return err
 	}
 
-	// 如果有预设的第一帧数据，先发送
+	// 清除协议探测阶段(30s)的 deadline:直连路径若不清理,
+	// 所有直连流量会在启动 30 秒后被强杀(gui 核心同款修复)
+	conn.SetDeadline(time.Time{})
+
+	// 如果有预设的第一帧数据,先发送
 	if firstFrame != "" {
 		if _, err := targetConn.Write([]byte(firstFrame)); err != nil {
 			return err
@@ -1509,7 +1713,7 @@ func handleDirectConnection(conn net.Conn, target, clientAddr string, mode int, 
 	}()
 
 	<-done
-	log.Printf("[分流] %s 直连已断开: %s", clientAddr, target)
+	logDebug("直连", "%s 已断开: %s", clientAddr, target)
 	return nil
 }
 
@@ -1535,7 +1739,7 @@ func sendSuccessResponse(conn net.Conn, mode int) error {
 		_, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		return err
 	case modeHTTPProxy:
-		// HTTP GET/POST 等不需要发送响应，直接转发目标服务器的响应
+		// HTTP GET/POST 等不需要发送响应,直接转发目标服务器的响应
 		return nil
 	}
 	return nil
