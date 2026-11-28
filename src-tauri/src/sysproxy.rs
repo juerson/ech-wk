@@ -24,6 +24,7 @@ pub fn set_system_proxy(host: &str, port: &str) -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
         use windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST;
         use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
+        use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
         use windows::Win32::UI::WindowsAndMessaging::SMTO_NORMAL;
         use windows::core::HSTRING;
         use windows::Win32::Foundation::WPARAM;
@@ -35,11 +36,11 @@ pub fn set_system_proxy(host: &str, port: &str) -> Result<()> {
             WM_SETTINGCHANGE,
             WPARAM(0),
             LPARAM(settings.as_ptr() as isize),
-            SMTO_NORMAL,
-            5000,
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
+            1000,
             None,
         );
-        
+
         if result.0 == 0 {
             warn!("Failed to broadcast proxy settings change");
         }
@@ -76,6 +77,7 @@ pub fn disable_system_proxy() -> Result<()> {
         use windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
         use windows::Win32::UI::WindowsAndMessaging::HWND_BROADCAST;
         use windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE;
+        use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
         use windows::Win32::UI::WindowsAndMessaging::SMTO_NORMAL;
         use windows::core::HSTRING;
         use windows::Win32::Foundation::WPARAM;
@@ -87,37 +89,18 @@ pub fn disable_system_proxy() -> Result<()> {
             WM_SETTINGCHANGE,
             WPARAM(0),
             LPARAM(settings.as_ptr() as isize),
-            SMTO_NORMAL,
-            5000,
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
+            1000,
             None,
         );
-        
+
         if result.0 == 0 {
             warn!("Failed to broadcast proxy settings change");
         }
     }
 
-    // 额外：使用 PowerShell 命令强制禁用系统代理
-    use std::process::Command;
-    use std::os::windows::process::CommandExt;
-    
-    let powershell_result = Command::new("powershell")
-        .args(&["-Command", "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -Name ProxyEnable -Value 0"])
-        .creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .output();
-
-    match powershell_result {
-        Ok(output) => {
-            if !output.status.success() {
-                warn!("PowerShell proxy disable command failed: {}", String::from_utf8_lossy(&output.stderr));
-            } else {
-                info!("PowerShell proxy disable command executed successfully");
-            }
-        }
-        Err(e) => {
-            warn!("Failed to execute PowerShell proxy disable command: {}", e);
-        }
-    }
+    // 注: 不再用 PowerShell 重复写一遍注册表(注册表已在上方写完,
+    // 额外启动 powershell.exe 会拖慢系统代理开关和退出速度 0.5~2 秒)
 
     info!("System proxy disabled");
     Ok(())
