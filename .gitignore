@@ -5,3 +5,4 @@ gui.dist
 gui.build
 *.spec
 __pycache__
+*.exe
