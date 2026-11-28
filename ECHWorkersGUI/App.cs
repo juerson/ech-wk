@@ -24,12 +24,12 @@ namespace ECHWorkersGUI
         private ToolStripMenuItem? _trayMenuStartItem;
         private ToolStripMenuItem? _trayMenuStopItem;
 
-        // 路由规则映射
+        // 路由分流映射
         private readonly Dictionary<string, string> routingModeMap = new()
         {
             { "global", "全局模式" },
-            { "bypass_cn", "绕过中国大陆" },
-            { "none", "不使用" }
+            { "bypass_cn", "规则模式(大陆直连+广告过滤)" }, // -routing=rule
+            { "none", "直连模式" }
         };
         #endregion
 
@@ -47,8 +47,9 @@ namespace ECHWorkersGUI
             this.FormClosing += Form1_FormClosing;
             this.Resize += Form1_Resize;
 
-            // 初始化顺序：路由框 -> 隐藏启动框 -> 加载配置 -> 绑定事件 -> 填充状态
+            // 初始化顺序：路由框 -> ECH框 -> 隐藏启动框 -> 加载配置 -> 绑定事件 -> 填充状态
             InitializeRoutingComboBox();
+            InitializeEchComboBox();
             InitializeAutoStartHideCheckBox();
             LoadConfig();
             BindDirtyEvents();
@@ -145,6 +146,41 @@ namespace ECHWorkersGUI
             //     this.Hide();
             // }
         }
+
+        // 接收其他实例发来的“显示窗口”消息（用于防止多开）
+        protected override void WndProc(ref Message m)
+        {
+            if (SingleInstance.ActivateMessage != 0 && m.Msg == SingleInstance.ActivateMessage)
+            {
+                ShowAndActivateWindow();
+                return;
+            }
+
+            base.WndProc(ref m);
+        }
+
+        // 把窗口从托盘/最小化状态恢复并显示到最前面
+        private void ShowAndActivateWindow()
+        {
+            if (!this.Visible)
+            {
+                this.Show();
+            }
+
+            if (this.WindowState == FormWindowState.Minimized)
+            {
+                this.WindowState = FormWindowState.Normal;
+            }
+
+            this.Activate();
+            this.BringToFront();
+
+            // 再抢一次前台，确保窗口浮到最上层
+            SetForegroundWindow(this.Handle);
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
         #endregion
 
         #region UI组件初始化
@@ -169,6 +205,21 @@ namespace ECHWorkersGUI
             }
         }
 
+        // 初始化 ECH 开关下拉框（开启/禁用）
+        private void InitializeEchComboBox()
+        {
+            comboBoxECH.Items.Clear();
+
+            comboBoxECH.Items.Add(new EchModeItem { Enabled = true, Name = "开启" });
+            comboBoxECH.Items.Add(new EchModeItem { Enabled = false, Name = "禁用" });
+
+            // 默认开启；旧配置文件缺少 use_ech 字段时同样按开启处理
+            if (comboBoxECH.Items.Count > 0)
+            {
+                comboBoxECH.SelectedIndex = 0;
+            }
+        }
+
         // 初始化隐藏启动CheckBox
         private void InitializeAutoStartHideCheckBox()
         {
@@ -186,6 +237,7 @@ namespace ECHWorkersGUI
             textBoxEch.TextChanged += AnyTextBox_TextChanged;
             textBoxIp.TextChanged += AnyTextBox_TextChanged;
             comboBoxRouting.SelectedIndexChanged += AnyTextBox_TextChanged;
+            comboBoxECH.SelectedIndexChanged += AnyTextBox_TextChanged;
         }
         #endregion
 
@@ -310,7 +362,6 @@ namespace ECHWorkersGUI
             // 2. 启动控制菜单项（顶层）
             var startMenuItem = new ToolStripMenuItem("启动服务");
             startMenuItem.Enabled = buttonStart.Enabled;
-            startMenuItem.Click += (_, __) =>
             startMenuItem.Click += (_, __) =>
             {
                 if (buttonStart.Enabled)
@@ -560,12 +611,13 @@ namespace ECHWorkersGUI
                     {
                         id = serverId,
                         name = "默认服务器",
-                        server = "worker.username.workers.dev",
+                        server = "service.domain.com",
                         listen = $"127.0.0.1:{randomPort}",
                         token = "",
-                        ip = "r2.dev",
-                        dns = "dns.alidns.com/dns-query",
+                        ip = "www.visa.com,104.18.13.155,104.18.12.0/24",
+                        dns = "https://223.5.5.5/dns-query",
                         ech = "cloudflare-ech.com",
+                        use_ech = true,
                         routing_mode = "global"
                     }
                 },
@@ -697,13 +749,24 @@ namespace ECHWorkersGUI
             textBoxDns.Text = server.dns;
             textBoxEch.Text = server.ech;
 
-            // 设置路由规则下拉框
+            // 设置路由分流下拉框
             var routingText = server.routing_mode;
             foreach (var item in comboBoxRouting.Items)
             {
                 if (item is RoutingModeItem routingItem && routingItem.Id == routingText)
                 {
                     comboBoxRouting.SelectedItem = item;
+                    break;
+                }
+            }
+
+            // 设置 ECH 开关下拉框
+            bool useEch = server.use_ech;
+            foreach (var item in comboBoxECH.Items)
+            {
+                if (item is EchModeItem echItem && echItem.Enabled == useEch)
+                {
+                    comboBoxECH.SelectedItem = item;
                     break;
                 }
             }
@@ -738,6 +801,9 @@ namespace ECHWorkersGUI
             {
                 server.routing_mode = routingItem.Id;
             }
+
+            // 保存 ECH 开关
+            server.use_ech = comboBoxECH.SelectedItem is EchModeItem echMode && echMode.Enabled;
 
             // 刷新ComboBox显示，不触发SelectedIndexChanged事件
             int idx = comboBox1.SelectedIndex;
@@ -1040,6 +1106,7 @@ namespace ECHWorkersGUI
                 ip = currentServer.ip,
                 dns = currentServer.dns,
                 ech = currentServer.ech,
+                use_ech = currentServer.use_ech,
                 routing_mode = currentServer.routing_mode
             };
 
@@ -1145,6 +1212,7 @@ namespace ECHWorkersGUI
             textBoxDns.Text = string.Empty;
             textBoxEch.Text = string.Empty;
             comboBoxRouting.SelectedIndex = 0;
+            comboBoxECH.SelectedIndex = 0;
         }
         #endregion
 
@@ -1316,6 +1384,13 @@ namespace ECHWorkersGUI
                 // 添加ECH参数
                 if (!string.IsNullOrEmpty(server.ech))
                     args.Add($"-ech \"{server.ech}\"");
+
+                // 添加ECH开关参数
+                // 注意：Go 版 CLI 的 -use-ech 是布尔开关，只要参数出现就视为“已设置”，
+                // 传 -use-ech=false 仍会被当作开启（导致永远开启 ECH 的 bug）。
+                // 因此仅在开启时添加 -use-ech，禁用时完全不传该参数。
+                if (server.use_ech)
+                    args.Add("-use-ech");
                 
                 // 添加路由模式参数
                 if (!string.IsNullOrEmpty(server.routing_mode))
@@ -1413,6 +1488,7 @@ namespace ECHWorkersGUI
             textBoxDns.ReadOnly = running;
             textBoxEch.ReadOnly = running;
             comboBoxRouting.Enabled = !running;
+            comboBoxECH.Enabled = !running;
             comboBox1.Enabled = !running;
             button3.Enabled = !running;  // 新增按钮
             button4.Enabled = !running;  // 重命名按钮
@@ -1463,6 +1539,14 @@ namespace ECHWorkersGUI
         public override string ToString() => Name;
     }
 
+    // ECH 开关下拉框项
+    public class EchModeItem
+    {
+        public required bool Enabled { get; set; }   // true：开启 ECH；false：禁用 ECH
+        public required string Name { get; set; }    // 显示名称：开启/禁用
+        public override string ToString() => Name;
+    }
+
     // JSON配置文件结构
     public class ConfigData
     {
@@ -1502,6 +1586,7 @@ namespace ECHWorkersGUI
         public string ip { get; set; } = string.Empty;           // 优选IP地址
         public string dns { get; set; } = string.Empty;          // DNS服务器
         public string ech { get; set; } = string.Empty;          // ECH配置
+        public bool use_ech { get; set; } = true;                // 是否开启 ECH；旧配置缺少该字段时默认开启
         public string routing_mode { get; set; } = string.Empty; // 路由模式
     }
     #endregion
