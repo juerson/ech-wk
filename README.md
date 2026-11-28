@@ -22,20 +22,26 @@
 ### 环境准备
 
 1. 安装 Rust (推荐 1.70+)
-2. 安装 Node.js (推荐 18+)
+2. 安装 Tauri CLI (必须,`cargo tauri` 子命令由它提供):
+   ```bash
+   cargo install tauri-cli --locked
+   ```
+   > 注意: `create-tauri-app` 只是创建新项目的脚手架工具,与本项目构建无关;装了它并不会获得 `cargo tauri` 命令。
 3. 安装系统依赖：
    ```bash
    # Windows
    # 安装 Visual Studio Build Tools 或 Visual Studio Community
-   
-   # Linux
+   # 另需 WebView2 (Win 11 自带,Win 10 一般也已随更新安装)
+
+   # Linux (Tauri 2)
    sudo apt update
-   sudo apt install libwebkit2gtk-4.0-dev \
+   sudo apt install libwebkit2gtk-4.1-dev \
        build-essential \
        curl \
        wget \
+       file \
+       libxdo-dev \
        libssl-dev \
-       libgtk-3-dev \
        libayatana-appindicator3-dev \
        librsvg2-dev
    ```
@@ -48,21 +54,12 @@
    cd ech-wk
    ```
 
-2. 安装依赖：
-   ```bash
-   # 安装 Rust 依赖
-   cargo build
-   
-   # 安装前端依赖（如果有）
-   npm install
-   ```
-
-3. 开发模式运行：
+2. 开发模式运行（首次运行自动编译 Rust 依赖,无需手动 `cargo build`）：
    ```bash
    cargo tauri dev
    ```
 
-4. 构建发布版本：
+3. 构建发布版本：
    ```bash
    cargo tauri build
    ```
