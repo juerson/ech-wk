@@ -6,6 +6,17 @@ const CONFIG = {
 	CF_FALLBACK_IPS: [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ=="), "84.235.245.18:34501"],
 };
 
+// 新兼容日期（>=2026-03-17）下 WebSocket 二进制帧默认以 Blob 投递，
+// 这里统一转成 Uint8Array，同时兼容旧运行时的 ArrayBuffer/TypedArray。
+const WS_OPEN = 1; // WebSocket.OPEN
+
+async function toUint8Array(data) {
+	if (data instanceof ArrayBuffer) return new Uint8Array(data);
+	if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	if (typeof Blob !== "undefined" && data instanceof Blob) return new Uint8Array(await data.arrayBuffer());
+	return null;
+}
+
 const SessionState = {
 	INIT: "init",             // 构造后，未 CONNECT
 	CONNECTING: "connecting", // connect() 中
@@ -47,7 +58,9 @@ function isCFError(err) {
 
 function safeCloseWebSocket(ws) {
 	try {
-		if (ws.readyState === WebSocket.READY_STATE_OPEN || ws.readyState === WebSocket.READY_STATE_CLOSING) {
+		// 新兼容日期下收到 Close 帧后运行时会自动回包并把 readyState 置为 CLOSED，
+		// 这里只在真正 OPEN 时主动关闭，避免在 CLOSED/CLOSING 状态下调用 close() 抛错。
+		if (ws && ws.readyState === WS_OPEN) {
 			ws.close(1000, "closed");
 		}
 	} catch { }
@@ -91,9 +104,11 @@ class WebSocketSession {
 
 			if (typeof data === "string") {
 				await this.handleControl(data);
-			} else if (data instanceof ArrayBuffer) {
-				await this.forwardBinary(new Uint8Array(data));
+				return;
 			}
+
+			const bytes = await toUint8Array(data);
+			if (bytes) await this.forwardBinary(bytes);
 		} catch (err) {
 			this.sendError(err);
 			this.close();
@@ -153,7 +168,7 @@ class WebSocketSession {
 			while (!this.closed) {
 				const { done, value } = await this.remoteReader.read();
 				if (done) break;
-				if (this.ws.readyState !== WebSocket.READY_STATE_OPEN) break;
+				if (this.ws.readyState !== WS_OPEN) break;
 				if (value) this.ws.send(value);
 			}
 		} catch (err) {
@@ -260,6 +275,8 @@ export class EchServerDo extends DurableObject {
 		}
 
 		const [client, server] = Object.values(new WebSocketPair());
+		// 显式指定二进制帧以 ArrayBuffer 投递（新兼容日期默认是 Blob）
+		server.binaryType = "arraybuffer";
 		server.accept();
 
 		// 从 URL path 提取 fallback (host-port)替换为 host:port 格式
@@ -279,7 +296,14 @@ export default {
 			return new Response(pathname === '/' ? "hello world!" : "404 Not found!", { status: 200 });
 		}
 		try {
-			const stub = env.ECH_SERVER_DO.getByName("echserver");
+			const firstSegment = pathname.split("/").filter(Boolean)[0] ?? CONFIG.TOKEN;
+			const id = env.ECH_SERVER_DO.idFromName(firstSegment || "default");
+			/**
+			 * https://developers.cloudflare.com/durable-objects/reference/data-location/#supported-locations-1
+			 * 部署到指定区域，部署后，难更改
+			 * 热门地区：wnam 北美西部, enam 北美东部，apac-ne 亚太东北部，apac-se 亚太东南部，apac 亚太地区
+			 */
+			const stub = env.ECH_SERVER_DO.get(id, { locationHint: "wnam" });
 			return await stub.fetch(request);
 		} catch (err) {
 			return new Response("Durable Object error: " + (err?.message || err), { status: 500 });
