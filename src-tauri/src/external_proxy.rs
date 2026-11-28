@@ -14,6 +14,21 @@ use std::sync::Mutex as StdMutex;
 // 全局输出缓冲区
 static OUTPUT_BUFFER: StdMutex<Vec<String>> = StdMutex::new(Vec::new());
 
+/// DoH 地址规范化: 没有 http:// 或 https:// 前缀时自动补 https://
+fn normalize_doh_url(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        info!("DNS server missing scheme, prepending https:// -> {}", trimmed);
+        format!("https://{}", trimmed)
+    }
+}
+
 // 添加输出到缓冲区
 fn add_output(line: String) {
     if let Ok(mut buffer) = OUTPUT_BUFFER.lock() {
@@ -117,9 +132,11 @@ impl ExternalProxyServer {
         }
 
         // 可选参数：ECH 查询 DoH 服务器
+        // 用户漏写时自动补 https://
         if !self.config.dns_server.is_empty() {
+            let dns = normalize_doh_url(&self.config.dns_server);
             cmd.arg("-dns");
-            cmd.arg(&self.config.dns_server);
+            cmd.arg(dns);
         }
 
         // 可选参数：ECH 查询域名
@@ -133,6 +150,11 @@ impl ExternalProxyServer {
             cmd.arg("-routing");
             cmd.arg(&self.config.routing_mode);
         }
+
+        // ECH 开关(ech-wk 核心 -use-ech 参数)。
+        // 注意: Go flag 包的 bool 标志必须写成 -use-ech=false 等号形式,
+        // 拆成两个独立参数时 "false" 会被当成位置参数丢弃,导致 ECH 恒为开启!
+        cmd.arg(format!("-use-ech={}", self.config.use_ech));
 
         // 设置标准输出和错误输出以便日志记录
         cmd.stdout(Stdio::piped());
@@ -163,6 +185,7 @@ impl ExternalProxyServer {
         if !self.config.routing_mode.is_empty() {
             info!("  Routing Mode: {}", self.config.routing_mode);
         }
+        info!("  UseECH: {}", self.config.use_ech);
 
         match cmd.spawn() {
             Ok(mut child) => {
