@@ -57,6 +57,8 @@ namespace ECHWorkersGUI
             button5 = new Button();
             groupBox1 = new GroupBox();
             groupBox2 = new GroupBox();
+            comboBoxECH = new ComboBox();
+            label1 = new Label();
             groupBox3 = new GroupBox();
             checkBoxAutoStartHide = new CheckBox();
             buttonStop = new Button();
@@ -74,7 +76,7 @@ namespace ECHWorkersGUI
             // 
             textBoxServer.Location = new Point(125, 43);
             textBoxServer.Name = "textBoxServer";
-            textBoxServer.Size = new Size(726, 30);
+            textBoxServer.Size = new Size(295, 30);
             textBoxServer.TabIndex = 1;
             // 
             // label2
@@ -98,7 +100,7 @@ namespace ECHWorkersGUI
             // 
             // process1
             // 
-            process1.StartInfo.CreateNewProcessGroup = false; // .NET 8.0不支持，如需要.NET 8.0，注释该行代码即可
+            process1.StartInfo.CreateNewProcessGroup = false;
             process1.StartInfo.Domain = "";
             process1.StartInfo.LoadUserProfile = false;
             process1.StartInfo.Password = null;
@@ -149,7 +151,7 @@ namespace ECHWorkersGUI
             // label4
             // 
             label4.AutoSize = true;
-            label4.Location = new Point(20, 195);
+            label4.Location = new Point(21, 192);
             label4.Name = "label4";
             label4.Size = new Size(82, 24);
             label4.TabIndex = 10;
@@ -165,7 +167,7 @@ namespace ECHWorkersGUI
             // label5
             // 
             label5.AutoSize = true;
-            label5.Location = new Point(454, 142);
+            label5.Location = new Point(19, 89);
             label5.Name = "label5";
             label5.Size = new Size(89, 24);
             label5.TabIndex = 16;
@@ -174,7 +176,7 @@ namespace ECHWorkersGUI
             // label6
             // 
             label6.AutoSize = true;
-            label6.Location = new Point(457, 92);
+            label6.Location = new Point(458, 89);
             label6.Name = "label6";
             label6.Size = new Size(82, 24);
             label6.TabIndex = 15;
@@ -183,7 +185,7 @@ namespace ECHWorkersGUI
             // label7
             // 
             label7.AutoSize = true;
-            label7.Location = new Point(20, 92);
+            label7.Location = new Point(458, 46);
             label7.Name = "label7";
             label7.Size = new Size(82, 24);
             label7.TabIndex = 14;
@@ -191,14 +193,14 @@ namespace ECHWorkersGUI
             // 
             // textBoxIp
             // 
-            textBoxIp.Location = new Point(557, 92);
+            textBoxIp.Location = new Point(558, 89);
             textBoxIp.Name = "textBoxIp";
             textBoxIp.Size = new Size(294, 30);
             textBoxIp.TabIndex = 13;
             // 
             // textBoxToken
             // 
-            textBoxToken.Location = new Point(126, 92);
+            textBoxToken.Location = new Point(558, 46);
             textBoxToken.Name = "textBoxToken";
             textBoxToken.Size = new Size(294, 30);
             textBoxToken.TabIndex = 12;
@@ -215,11 +217,11 @@ namespace ECHWorkersGUI
             // label9
             // 
             label9.AutoSize = true;
-            label9.Location = new Point(457, 192);
+            label9.Location = new Point(458, 192);
             label9.Name = "label9";
             label9.Size = new Size(82, 24);
             label9.TabIndex = 22;
-            label9.Text = "路由规则";
+            label9.Text = "路由分流";
             // 
             // textBoxEch
             // 
@@ -231,15 +233,15 @@ namespace ECHWorkersGUI
             // label10
             // 
             label10.AutoSize = true;
-            label10.Location = new Point(20, 142);
+            label10.Location = new Point(22, 141);
             label10.Name = "label10";
             label10.Size = new Size(82, 24);
             label10.TabIndex = 20;
-            label10.Text = "ECH地址";
+            label10.Text = "ECH域名";
             // 
             // textBoxDns
             // 
-            textBoxDns.Location = new Point(557, 142);
+            textBoxDns.Location = new Point(126, 89);
             textBoxDns.Name = "textBoxDns";
             textBoxDns.Size = new Size(294, 30);
             textBoxDns.TabIndex = 17;
@@ -300,6 +302,8 @@ namespace ECHWorkersGUI
             // 
             // groupBox2
             // 
+            groupBox2.Controls.Add(comboBoxECH);
+            groupBox2.Controls.Add(label1);
             groupBox2.Controls.Add(comboBoxRouting);
             groupBox2.Controls.Add(textBoxServer);
             groupBox2.Controls.Add(label2);
@@ -320,6 +324,24 @@ namespace ECHWorkersGUI
             groupBox2.TabIndex = 29;
             groupBox2.TabStop = false;
             groupBox2.Text = "参数设置";
+            // 
+            // comboBoxECH
+            // 
+            comboBoxECH.DropDownStyle = ComboBoxStyle.DropDownList;
+            comboBoxECH.FormattingEnabled = true;
+            comboBoxECH.Location = new Point(557, 139);
+            comboBoxECH.Name = "comboBoxECH";
+            comboBoxECH.Size = new Size(294, 32);
+            comboBoxECH.TabIndex = 25;
+            // 
+            // label1
+            // 
+            label1.AutoSize = true;
+            label1.Location = new Point(458, 141);
+            label1.Name = "label1";
+            label1.Size = new Size(82, 24);
+            label1.TabIndex = 24;
+            label1.Text = "开启ECH";
             // 
             // groupBox3
             // 
@@ -404,7 +426,7 @@ namespace ECHWorkersGUI
             linkClearLog.VisitedLinkColor = Color.Gray;
             linkClearLog.LinkClicked += LinkClearLog_LinkClicked;
             // 
-            // Form1
+            // App
             // 
             AutoScaleDimensions = new SizeF(11F, 24F);
             AutoScaleMode = AutoScaleMode.Font;
@@ -415,7 +437,7 @@ namespace ECHWorkersGUI
             Controls.Add(groupBox4);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
-            Name = "Form1";
+            Name = "App";
             RightToLeft = RightToLeft.No;
             RightToLeftLayout = true;
             Text = "ECHWorkers 客户端";
@@ -466,5 +488,7 @@ namespace ECHWorkersGUI
         private CheckBox checkBoxSystemProxy;
         private CheckBox checkBoxAutoStartHide;
         private LinkLabel linkClearLog;
+        private ComboBox comboBoxECH;
+        private Label label1;
     }
 }
