@@ -127,6 +127,10 @@ body {
 	background: #dc3545;
 }
 
+.btn-orange {
+	background: #f0a020;
+}
+
 .btn-group {
 	display: flex;
 	gap: 8px;
