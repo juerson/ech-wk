@@ -303,7 +303,7 @@ export default {
 			 * 部署到指定区域，部署后，难更改
 			 * 热门地区：wnam 北美西部, enam 北美东部，apac-ne 亚太东北部，apac-se 亚太东南部，apac 亚太地区
 			 */
-			const stub = env.ECH_SERVER_DO.get(id, { locationHint: "wnam" });
+			const stub = env.ECH_SERVER_DO.get(id, { locationHint: "apac-ne" });
 			return await stub.fetch(request);
 		} catch (err) {
 			return new Response("Durable Object error: " + (err?.message || err), { status: 500 });
