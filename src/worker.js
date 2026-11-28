@@ -1,5 +1,16 @@
 import { connect } from 'cloudflare:sockets';
 
+/**
+ * 兼容性说明（对齐 ech-doserver1，回滚/重写代码时请勿删除以下改动）：
+ * 新兼容日期（>= 2026-03-17）下运行时行为变化及对应处理：
+ * 1. WebSocket 二进制帧默认以 Blob 投递 → 在 accept() 之前显式设置
+ *    binaryType = "arraybuffer"，恢复 ArrayBuffer 投递；
+ * 2. toUint8Array() 统一兼容 ArrayBuffer / TypedArray / Blob，双保险；
+ * 3. WebSocket.READY_STATE_* 常量在新运行时可能不可用 → 用数字常量
+ *    WS_OPEN = 1（即 WebSocket.OPEN）替代；
+ * 4. 收到 Close 帧后运行时会自动回包并把 readyState 置为 CLOSED →
+ *    safeCloseWebSocket 仅在 OPEN 时调用 close()，避免在 CLOSED/CLOSING 状态下抛错。
+ */
 const CONFIG = {
 	TOKEN: '', // 填入访问令牌，留空则不验证
 	CF_FALLBACK_IPS: [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ=="), "84.235.245.18:34501"], // 填入优选IP
@@ -22,6 +33,8 @@ const PROTOCOL = {
 	STATUS_CONNECTED: 'CONNECTED',
 	STATUS_ERROR: 'ERROR:',
 };
+// WebSocket readyState 数字常量，替代 WebSocket.READY_STATE_OPEN，避免常量在新运行时不可用
+const WS_OPEN = 1;
 const log = {
 	debug: (...args) => CONFIG.LOG_LEVEL === 'debug' && console.log('[Session Debug]', ...args),
 	warn: (...args) => ['debug', 'warn'].includes(CONFIG.LOG_LEVEL) && console.warn('[Session Warn]', ...args),
@@ -106,9 +119,18 @@ function isCfError(err) {
 	return msg.includes('proxy request') || msg.includes('cannot connect') || msg.includes('cloudflare');
 }
 
+// 兼容 ArrayBuffer / TypedArray / Blob，统一转换为 Uint8Array（双保险）；无法识别时返回 null
+async function toUint8Array(data) {
+	if (data instanceof ArrayBuffer) return new Uint8Array(data);
+	if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+	if (typeof Blob !== 'undefined' && data instanceof Blob) return new Uint8Array(await data.arrayBuffer());
+	return null;
+}
+
 function safeCloseWebSocket(ws) {
 	try {
-		if (ws.readyState === WebSocket.READY_STATE_OPEN || ws.readyState === WebSocket.READY_STATE_CLOSING) {
+		// 仅在 OPEN 时关闭，避免 CLOSED/CLOSING 状态下调用 close() 抛错
+		if (ws.readyState === WS_OPEN) {
 			ws.close(1000, 'Server closed');
 		}
 	} catch (e) {
@@ -152,6 +174,8 @@ class ProxySession {
 	}
 
 	start() {
+		// 在 accept() 之前设置，恢复 ArrayBuffer 投递
+		this.clientSocket.binaryType = 'arraybuffer';
 		this.clientSocket.accept();
 		this.startTime = Date.now();
 		this.lastActive = this.startTime;
@@ -194,10 +218,13 @@ class ProxySession {
 				} else if (data === PROTOCOL.CMD_CLOSE) {
 					this.close();
 				}
-			} else if (data instanceof ArrayBuffer && this.remoteWriter) {
-				const bin = new Uint8Array(data);
-				this.slog.debug('Queueing binary write to remote, bytes:', bin.byteLength);
-				await this._writeRemote(bin);
+			} else if (typeof data !== 'string' && this.remoteWriter) {
+				// toUint8Array 兼容 ArrayBuffer / TypedArray / Blob，避免依赖单一 binaryType 行为
+				const bin = await toUint8Array(data);
+				if (bin) {
+					this.slog.debug('Queueing binary write to remote, bytes:', bin.byteLength);
+					await this._writeRemote(bin);
+				}
 			}
 		} catch (err) {
 			// 统一错误处理
@@ -294,7 +321,7 @@ class ProxySession {
 		this.remoteReadable = this.remoteSocket.readable;
 		const wsSink = new WritableStream({
 			write: (chunk) => {
-				if (this.clientSocket.readyState !== WebSocket.READY_STATE_OPEN) {
+				if (this.clientSocket.readyState !== WS_OPEN) {
 					throw new Error('WS closed');
 				}
 				const bytes = chunk?.byteLength || chunk?.length || 0;
@@ -340,7 +367,7 @@ class ProxySession {
 			while (!this.isClosed) {
 				const { done, value } = await reader.read();
 				if (done) break;
-				if (this.clientSocket.readyState !== WebSocket.READY_STATE_OPEN) break;
+				if (this.clientSocket.readyState !== WS_OPEN) break;
 				const bytes = value?.byteLength || value?.length || 0;
 				this.bytesFromRemote += bytes;
 				this.slog.debug(`Forwarding chunk to client (${modeLabel}), bytes:`, bytes);

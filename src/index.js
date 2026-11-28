@@ -1,6 +1,14 @@
 import { DurableObject } from "cloudflare:workers";
 import { connect } from 'cloudflare:sockets';
 
+/**
+ * 兼容性说明：
+ * 新兼容日期（>= 2026-03-17）下运行时行为变化及对应处理：
+ * 1. WebSocket 二进制帧默认以 Blob 投递 → 在 accept() 之前显式设置 binaryType = "arraybuffer"，恢复 ArrayBuffer 投递；
+ * 2. toUint8Array() 统一兼容 ArrayBuffer / TypedArray / Blob，双保险；
+ * 3. WebSocket.READY_STATE_* 常量在新运行时可能不可用 → 用数字常量 WS_OPEN = 1（即 WebSocket.OPEN）替代；
+ * 4. 收到 Close 帧后运行时会自动回包并把 readyState 置为 CLOSED → safeCloseWebSocket 仅在 OPEN 时调用 close()，避免在 CLOSED/CLOSING 状态下抛错。
+ */
 const CONFIG = {
 	TOKEN: '123456',									// 填入访问令牌，留空则不验证
 	CF_FALLBACK_IPS: [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ=="), "84.235.245.18:34501"],
@@ -10,6 +18,9 @@ const CONFIG = {
 	WRITE_RETRY_DELAY_MS: 100,				// 重试间隔（ms）
 	FORWARDING_MODE: 'native_loop',		// 数据转发模式('native_loop' 极速原生循环(推荐) | 'pipe_to' 标准pipeTo | 'manual_loop' 基础手动循环 )
 };
+
+// WebSocket readyState 数字常量，替代 WebSocket.READY_STATE_OPEN，避免常量在新运行时不可用
+const WS_OPEN = 1;
 
 function makeLogger(config, tag) {
 	return {
@@ -117,9 +128,18 @@ export class EchServer extends DurableObject {
 		return msg.includes('proxy request') || msg.includes('cannot connect') || msg.includes('cloudflare');
 	}
 
+	// 兼容 ArrayBuffer / TypedArray / Blob，统一转换为 Uint8Array（双保险）；无法识别时返回 null
+	async toUint8Array(data) {
+		if (data instanceof ArrayBuffer) return new Uint8Array(data);
+		if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+		if (typeof Blob !== 'undefined' && data instanceof Blob) return new Uint8Array(await data.arrayBuffer());
+		return null;
+	}
+
 	safeCloseWebSocket(ws) {
 		try {
-			if (ws.readyState === WebSocket.READY_STATE_OPEN || ws.readyState === WebSocket.READY_STATE_CLOSING) {
+			// 仅在 OPEN 时关闭，避免 CLOSED/CLOSING 状态下调用 close() 抛错
+			if (ws.readyState === WS_OPEN) {
 				ws.close(1000, 'Server closed');
 			}
 		} catch (e) {
@@ -155,6 +175,8 @@ export class EchServer extends DurableObject {
 			}
 
 			start() {
+				// 在 accept() 之前设置，恢复 ArrayBuffer 投递
+				this.clientSocket.binaryType = 'arraybuffer';
 				this.clientSocket.accept();
 				this.startTime = Date.now();
 				this.lastActive = this.startTime;
@@ -193,10 +215,13 @@ export class EchServer extends DurableObject {
 						} else if (data === this.do.PROTOCOL.CMD_CLOSE) {
 							this.close();
 						}
-					} else if (data instanceof ArrayBuffer && this.remoteWriter) {
-						const bin = new Uint8Array(data);
-						this.slog.debug('Queueing binary write to remote, bytes:', bin.byteLength);
-						await this._writeRemote(bin);
+					} else if (typeof data !== 'string' && this.remoteWriter) {
+						// toUint8Array 兼容 ArrayBuffer / TypedArray / Blob，避免依赖单一 binaryType 行为
+						const bin = await this.do.toUint8Array(data);
+						if (bin) {
+							this.slog.debug('Queueing binary write to remote, bytes:', bin.byteLength);
+							await this._writeRemote(bin);
+						}
 					}
 				} catch (err) {
 					this._handleError(err);
@@ -284,7 +309,7 @@ export class EchServer extends DurableObject {
 				this.remoteReadable = this.remoteSocket.readable;
 				const wsSink = new WritableStream({
 					write: (chunk) => {
-						if (this.clientSocket.readyState !== WebSocket.READY_STATE_OPEN) throw new Error('WS closed');
+						if (this.clientSocket.readyState !== WS_OPEN) throw new Error('WS closed');
 						const bytes = chunk?.byteLength || chunk?.length || 0;
 						this.bytesFromRemote += bytes;
 						this.slog.debug('Forwarding chunk to client (pipeTo), bytes:', bytes);
@@ -317,7 +342,7 @@ export class EchServer extends DurableObject {
 					while (!this.isClosed) {
 						const { done, value } = await reader.read();
 						if (done) break;
-						if (this.clientSocket.readyState !== WebSocket.READY_STATE_OPEN) break;
+						if (this.clientSocket.readyState !== WS_OPEN) break;
 						const bytes = value?.byteLength || value?.length || 0;
 						this.bytesFromRemote += bytes;
 						this.slog.debug(`Forwarding chunk to client (${modeLabel}), bytes:`, bytes);
@@ -469,7 +494,14 @@ export default {
 				return new Response(pathname === '/' ? "hello world!" : "Not found!", { status: 200 });
 			}
 			try {
-				const stub = env.ECH_SERVER.getByName('ECH');
+				const firstSegment = pathname.split("/").filter(Boolean)[0] ?? CONFIG.TOKEN;
+				const id = env.ECH_SERVER.idFromName(firstSegment || "default");
+				/**
+				 * https://developers.cloudflare.com/durable-objects/reference/data-location/#supported-locations-1
+				 * 部署到指定区域，部署后，难更改
+				 * 热门地区：wnam 北美西部, enam 北美东部，apac-ne 亚太东北部，apac-se 亚太东南部，apac 亚太地区
+				 */
+				const stub = env.ECH_SERVER.get(id, { locationHint: "apac-ne" }); // apac-ne 尝试几次都是部署到日本
 				return await stub.fetch(request);
 			} catch (e) {
 				return new Response('DO error: ' + String(e), { status: 500 });
