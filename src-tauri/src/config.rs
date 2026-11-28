@@ -35,6 +35,14 @@ pub struct Server {
     pub dns: String,
     pub ech: String,
     pub routing_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_ech: Option<bool>,
+}
+
+impl Server {
+    pub fn effective_use_ech(&self) -> bool {
+        self.use_ech.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +71,13 @@ pub struct ProxyConfig {
     pub dns_server: String,
     pub ech_domain: String,
     pub routing_mode: String,
+    /// 开启 ECH(界面/配置字段；外部 ech-workers.exe 无禁用 ECH 的命令行开关)
+    #[serde(default = "default_use_ech")]
+    pub use_ech: bool,
+}
+
+fn default_use_ech() -> bool {
+    true
 }
 
 impl Default for ProxyConfig {
@@ -75,6 +90,7 @@ impl Default for ProxyConfig {
             dns_server: "dns.alidns.com/dns-query".to_string(),
             ech_domain: "cloudflare-ech.com".to_string(),
             routing_mode: "global".to_string(),
+            use_ech: true,
         }
     }
 }
@@ -142,6 +158,7 @@ impl Config {
                 dns: "dns.alidns.com/dns-query".to_string(),
                 ech: "cloudflare-ech.com".to_string(),
                 routing_mode: "global".to_string(),
+                use_ech: None,
             };
             
             self.model.servers.push(default_server);
@@ -176,6 +193,7 @@ impl Config {
                 dns_server: server.dns.clone(),
                 ech_domain: server.ech.clone(),
                 routing_mode: server.routing_mode.clone(),
+                use_ech: server.effective_use_ech(),
             }
         } else {
             ProxyConfig::default()
@@ -191,7 +209,8 @@ impl Config {
             server.dns = config.dns_server;
             server.ech = config.ech_domain;
             server.routing_mode = config.routing_mode;
-            
+            server.use_ech = Some(config.use_ech);
+
             self.upsert_server(server);
         }
     }
