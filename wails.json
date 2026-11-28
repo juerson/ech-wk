@@ -1,0 +1,17 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "ECH Workers Client",
+  "outputfilename": "ECHWorkersGUI",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev:watcher": "",
+  "author": {
+    "name": "Juerson"
+  },
+  "info": {
+    "productName": "ECH Workers Client",
+    "productVersion": "2.0.0",
+    "copyright": "Copyright © 2026",
+    "comments": "WebSocket + ECH 安全代理客户端 (Wails GUI)"
+  }
+}

@@ -38,7 +38,8 @@ func (r *EmbeddedRunner) Start(c Config, onLog func(string)) error {
 		return fmt.Errorf("server is already running")
 	}
 
-	// 转换配置
+	// 转换配置(ECH 开关跟随服务器配置,旧配置默认启用;
+	// 查询/握手失败自动降级普通 TLS;其余新参数走 core 默认值)
 	proxyConfig := core.ProxyConfig{
 		ListenAddr:  c.Listen,
 		ServerAddr:  c.Server,
@@ -47,6 +48,7 @@ func (r *EmbeddedRunner) Start(c Config, onLog func(string)) error {
 		DNSServer:   c.DNS,
 		ECHDomain:   c.ECH,
 		RoutingMode: c.RoutingMode,
+		UseECH:      c.UseECH,
 	}
 
 	// 创建代理服务器

@@ -27,6 +27,7 @@ type Config struct {
 	DNS         string
 	ECH         string
 	RoutingMode string
+	UseECH      bool       // 是否启用 ECH(旧配置默认启用)
 	Mode        RunnerMode // 运行模式
 }
 

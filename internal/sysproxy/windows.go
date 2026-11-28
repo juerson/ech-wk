@@ -41,6 +41,11 @@ func Set(enabled bool, listenAddr string) error {
 	return nil
 }
 
+// NormalizeListen 规整监听地址(供调用方做覆盖检测比对)
+func NormalizeListen(listenAddr string) string {
+	return normalizeListen(listenAddr)
+}
+
 func normalizeListen(listenAddr string) string {
 	l := strings.TrimSpace(listenAddr)
 	if l == "" {

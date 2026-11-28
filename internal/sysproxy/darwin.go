@@ -51,3 +51,15 @@ func IsEnabled() (bool, error) {
 func CurrentServer() (string, error) {
 	return "", nil
 }
+
+// NormalizeListen 规整监听地址(供调用方做覆盖检测比对)
+func NormalizeListen(listenAddr string) string {
+	l := strings.TrimSpace(listenAddr)
+	if l == "" {
+		return l
+	}
+	if strings.Contains(l, ":") {
+		return l
+	}
+	return "127.0.0.1:" + l
+}

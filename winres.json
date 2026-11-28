@@ -1,0 +1,29 @@
+{
+  "RT_GROUP_ICON": {
+    "#3": {
+      "0000": [
+        "app256.png"
+      ]
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0000": {
+        "identity": {
+          "name": "ECH Workers Client",
+          "version": "2.0.0.0"
+        },
+        "description": "ECH Workers Client - WebSocket + ECH 安全代理",
+        "minimum-os": "win7",
+        "execution-level": "as invoker",
+        "ui-access": false,
+        "auto-elevate": false,
+        "dpi-awareness": "per monitor v2",
+        "resource-languages": [
+          "zh-CN"
+        ],
+        "active-code-page": "UTF-8"
+      }
+    }
+  }
+}

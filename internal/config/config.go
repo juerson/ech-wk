@@ -24,6 +24,13 @@ type Server struct {
 	DNS         string `json:"dns"`
 	ECH         string `json:"ech"`
 	RoutingMode string `json:"routing_mode"`
+	// UseECH 为 nil(旧配置无此字段)时默认启用 ECH
+	UseECH *bool `json:"use_ech,omitempty"`
+}
+
+// EffectiveUseECH 返回 ECH 是否启用(nil → 默认启用)
+func (s Server) EffectiveUseECH() bool {
+	return s.UseECH == nil || *s.UseECH
 }
 
 type FileModel struct {

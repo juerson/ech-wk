@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ECH Workers Client</title>
+    <link rel="stylesheet" href="src/style.css" />
+    <script>
+        // 首帧主题预置:默认跟随 Windows 系统深浅色,localStorage 显式选择优先
+        (function () {
+            try {
+                var t = localStorage.getItem("ech-theme") || "auto";
+                var dark = t === "auto"
+                    ? window.matchMedia("(prefers-color-scheme: dark)").matches
+                    : t === "dark";
+                if (!dark) document.documentElement.classList.add("light");
+            } catch (e) { /* 忽略 */ }
+        })();
+    </script>
+</head>
+
+<body>
+    <div class="app">
+        <!-- 顶栏 -->
+        <header class="topbar">
+            <div class="brand">
+                <div class="brand-badge">
+                    <svg viewBox="0 0 24 24" width="16" height="16" fill="none">
+                        <path d="M13 2L4.5 13.5H11L9.5 22L19.5 9.5H12.5L13 2Z" fill="url(#bolt)" />
+                        <defs>
+                            <linearGradient id="bolt" x1="4" y1="2" x2="20" y2="22" gradientUnits="userSpaceOnUse">
+                                <stop stop-color="#6ea8ff" />
+                                <stop offset="1" stop-color="#3b6fe0" />
+                            </linearGradient>
+                        </defs>
+                    </svg>
+                </div>
+                <div class="brand-text">
+                    <div class="brand-title">ECH Workers Client</div>
+                </div>
+            </div>
+
+            <div class="topbar-right">
+                <div class="status-pill" id="statusPill">
+                    <span class="status-dot" id="statusDot"></span>
+                    <span id="statusText">已停止</span>
+                </div>
+                <button class="btn btn-icon" id="themeBtn" title="切换深浅色(双击恢复跟随系统)">
+                    <span id="themeIcon">☀</span>
+                </button>
+            </div>
+        </header>
+
+        <main class="content">
+            <!-- 服务器设置 -->
+            <section class="card slim">
+                <div class="card-head">
+                    <h2>服务器设置</h2>
+                </div>
+                <div class="server-row">
+                    <span class="inline-label">选择服务器</span>
+                    <div class="select-wrap grow">
+                        <select id="serverSelect"></select>
+                    </div>
+                    <button class="btn btn-ghost" id="addBtn" title="新增服务器(监听端口自动分配)">新增</button>
+                    <button class="btn btn-ghost" id="saveBtn" title="保存当前配置">保存</button>
+                    <button class="btn btn-ghost" id="renameBtn" title="重命名当前服务器">重命名</button>
+                    <button class="btn btn-ghost btn-danger-ghost" id="delBtn" title="删除当前服务器">删除</button>
+                </div>
+            </section>
+
+            <!-- 参数设置 -->
+            <section class="card slim">
+                <div class="card-head">
+                    <h2>参数设置</h2>
+                </div>
+                <div class="form-grid">
+                    <div class="field">
+                        <label class="label" for="fServer">服务地址 <em>*</em></label>
+                        <div class="input-secret">
+                            <input id="fServer" type="password" placeholder="your-worker.workers.dev:443"
+                                spellcheck="false" />
+                            <button class="eye" data-target="fServer" title="显示/隐藏">👁</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fToken">身份令牌</label>
+                        <div class="input-secret">
+                            <input id="fToken" type="password" placeholder="Worker 校验令牌(可留空)" spellcheck="false" />
+                            <button class="eye" data-target="fToken" title="显示/隐藏">👁</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fDNS">DOH 地址</label>
+                        <input id="fDNS" type="text" placeholder="https://223.5.5.5/dns-query" spellcheck="false" />
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fIP">优选地址 <em>*</em></label>
+                        <div class="input-secret">
+                            <input id="fIP" type="password" placeholder="字面 IP / CIDR 段 / 域名,逗号分隔" spellcheck="false" />
+                            <button class="eye" data-target="fIP" title="显示/隐藏">👁</button>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fECH">ECH 域名</label>
+                        <input id="fECH" type="text" placeholder="cloudflare-ech.com" spellcheck="false" />
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fECHToggle">开启 ECH</label>
+                        <div class="select-wrap">
+                            <select id="fECHToggle">
+                                <option value="1">启用</option>
+                                <option value="0">禁用</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fListen">监听地址 <em>*</em></label>
+                        <input id="fListen" type="text" placeholder="127.0.0.1:30000" spellcheck="false" />
+                    </div>
+                    <div class="field">
+                        <label class="label" for="fRouting">路由分流</label>
+                        <div class="select-wrap">
+                            <select id="fRouting">
+                                <option value="global">全局模式</option>
+                                <option value="bypass_cn">规则模式(大陆直连+广告过滤)</option>
+                                <option value="none">直连模式</option>
+                            </select>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 控制 -->
+            <section class="card slim">
+                <div class="control-row">
+                    <label class="switch-item">
+                        <span class="switch" id="swProxy"><span class="knob"></span></span>
+                        <span class="switch-label">系统代理</span>
+                    </label>
+                    <label class="switch-item">
+                        <span class="switch" id="swAuto"><span class="knob"></span></span>
+                        <span class="switch-label">开机启动</span>
+                    </label>
+                    <span class="switch-hint" id="switchHint"></span>
+                    <div class="control-btns">
+                        <button class="btn btn-primary" id="startBtn">
+                            <svg viewBox="0 0 24 24" width="13" height="13">
+                                <path d="M8 5v14l11-7z" fill="currentColor" />
+                            </svg>
+                            启动代理
+                        </button>
+                        <button class="btn btn-danger" id="stopBtn" disabled>
+                            <svg viewBox="0 0 24 24" width="13" height="13">
+                                <rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" />
+                            </svg>
+                            停止
+                        </button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- 运行日志 -->
+            <section class="card slim log-card">
+                <div class="card-head">
+                    <h2>运行日志</h2>
+                    <div class="log-tools">
+                        <div class="chips" id="levelChips">
+                            <button class="chip active" data-level="ALL">全部</button>
+                            <button class="chip" data-level="INFO">信息</button>
+                            <button class="chip" data-level="WARN">警告</button>
+                            <button class="chip" data-level="ERROR">错误</button>
+                            <button class="chip" data-level="SYSTEM">系统</button>
+                        </div>
+                        <button class="btn btn-ghost" id="clearLogBtn">清空日志</button>
+                    </div>
+                </div>
+                <div class="log-wrap" id="logWrap">
+                    <div class="log-area" id="logArea"></div>
+                    <button class="jump-bottom" id="jumpBottom" hidden>↓ 回到最新</button>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- 通用模态框 -->
+    <div class="modal-mask" id="modalMask" hidden>
+        <div class="modal">
+            <h3 id="modalTitle">标题</h3>
+            <p class="modal-msg" id="modalMsg" hidden></p>
+            <input id="modalInput" type="text" hidden />
+            <div class="modal-actions">
+                <button class="btn btn-ghost" id="modalCancel">取消</button>
+                <button class="btn btn-primary" id="modalOk">确定</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast 容器 -->
+    <div class="toasts" id="toasts"></div>
+
+    <script type="module" src="src/main.js"></script>
+</body>
+
+</html>
