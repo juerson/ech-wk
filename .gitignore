@@ -1,7 +1,7 @@
 env
 dist
 build
-gui.spec
-env_nuitka
-gui.build
 gui.dist
+gui.build
+*.spec
+__pycache__
