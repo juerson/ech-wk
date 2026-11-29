@@ -284,7 +284,11 @@ export class EchServerDo extends DurableObject {
 
 		new WebSocketSession(server, pathFallback, this.env);
 
-		return new Response(null, { status: 101, webSocket: client });
+		// 回显客户端请求的子协议(=token):兼容日期 2026-11-24 的 workerd 强制校验
+		// 101 响应必须选定子协议,缺失会导致握手失败 "Server sent no subprotocol"
+		const responseInit = { status: 101, webSocket: client };
+		if (this.token) responseInit.headers = { "Sec-WebSocket-Protocol": this.token };
+		return new Response(null, responseInit);
 	}
 }
 
