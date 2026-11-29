@@ -529,9 +529,13 @@ export default {
 			const session = new ProxySession(server, pathFallbackParsed);
 			ctx.waitUntil(session.start());
 
+			// 回显客户端请求的子协议:兼容日期 2026-11-24 的 workerd 强制校验 101 响应
+			// 必须选定子协议(CONFIG.TOKEN 为空时也必须回显,否则握手失败，
+			// 出现WebSocket protocol error: SubProtocol error: Server sent no subprotocol)
 			const responseInit = { status: 101, webSocket: client };
-			if (CONFIG.TOKEN) {
-				responseInit.headers = { 'Sec-WebSocket-Protocol': CONFIG.TOKEN };
+			const clientProto = (request.headers.get('Sec-WebSocket-Protocol') || '').split(',')[0].trim();
+			if (clientProto) {
+				responseInit.headers = { 'Sec-WebSocket-Protocol': clientProto };
 			}
 			return new Response(null, responseInit);
 
