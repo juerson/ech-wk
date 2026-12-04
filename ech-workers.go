@@ -303,17 +303,6 @@ func classifyProbe(status int, contentType, body string) serverMode {
 	return modeUnknown
 }
 
-// noteServerModeHeaders 用 101 响应头兜底确认 Worker 模式(不覆盖已确定的 DO)。
-func noteServerModeHeaders(h http.Header) {
-	if getServerMode() != modeUnknown {
-		return
-	}
-	if h.Get("Sec-WebSocket-Protocol") != "" {
-		setServerMode(modeWorker)
-		logInfo("连接", "部署类型已确认为 Worker")
-	}
-}
-
 // ======================== DO 额度熔断 ========================
 
 var quotaBlockedUntil atomic.Int64
@@ -886,9 +875,6 @@ func dialWSToIP(ctx context.Context, wsURL, host, dialIP, port string) (*websock
 			return nil, fmt.Errorf("WS 握手失败: HTTP %d %s: %s", resp.StatusCode, resp.Status, strings.TrimSpace(string(body)))
 		}
 		return nil, err
-	}
-	if resp != nil {
-		noteServerModeHeaders(resp.Header)
 	}
 	return wsConn, nil
 }
