@@ -1,0 +1,63 @@
+[package]
+name = "ech-workers-rs"
+version = "0.2.0"
+edition = "2024"
+
+# 单产物 ech-workers.exe：与 Go 版 client-core 同名，GUI 端切换核心零改动
+[[bin]]
+name = "ech-workers"
+path = "src/main.rs"
+
+[dependencies]
+# 异步运行时
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+
+# WebSocket 唯一实现（Connector::Rustls 允许传入自建 TLS 配置，承载 ECH）
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+
+# TLS 唯一栈（stable 0.23 含原生 ECH，实验性）；与 tokio-tungstenite 0.30 同版本树
+# 注意：0.24.0-dev 系列暂不可用——tokio-rustls/rustls-platform-verifier 仍锁定 rustls ^0.23
+rustls = "0.23"
+tokio-rustls = "0.26"
+rustls-platform-verifier = "0.7"
+
+# ECH 的 BoringSSL 后端（ech-boring feature）：Chrome/Cloudflare 同款 ECH 实现，
+# 解决 rustls 实验版 ECH 与 CF 边缘的兼容性问题。构建需 CMake + NASM 工具链
+# （boring-sys 从源码编译 BoringSSL），默认不启用——启用见 --features ech-boring
+boring = { version = "5", optional = true }
+boring-sys = { version = "5", optional = true }
+tokio-boring = { version = "5", optional = true }
+foreign-types = { version = "0.5", optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+
+# DNS wire 唯一解析实现（含 HTTPS RR 的 ech 参数提取）
+hickory-proto = "0.26"
+
+# 序列化：config.json / rules.yaml
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# CLI（Go flag 单横线语义靠 argv 预处理适配）
+clap = { version = "4", features = ["derive"] }
+
+# 其余
+anyhow = "1"   # 错误传递（全项目统一）
+regex = "1"    # DOMAIN-REGEX 规则
+ruzstd = "0.9" # .mrs 规则集 zstd 解压（纯 Rust）
+
+[features]
+default = []
+# ECH 走 BoringSSL 后端（默认关：rustls 实验版 ECH 不可用时切换此特性）
+ech-boring = [
+    "dep:boring",
+    "dep:boring-sys",
+    "dep:tokio-boring",
+    "dep:foreign-types",
+    "dep:rustls-native-certs",
+]
+
+[profile.release]
+strip = true
+lto = true
