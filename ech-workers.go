@@ -308,7 +308,7 @@ func noteServerModeHeaders(h http.Header) {
 	if getServerMode() != modeUnknown {
 		return
 	}
-	if h.Get("Access-Control-Allow-Origin") != "" || h.Get("Sec-WebSocket-Protocol") != "" {
+	if h.Get("Sec-WebSocket-Protocol") != "" {
 		setServerMode(modeWorker)
 		logInfo("连接", "部署类型已确认为 Worker")
 	}
