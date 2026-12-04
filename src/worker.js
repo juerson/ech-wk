@@ -1,7 +1,7 @@
 import { connect } from 'cloudflare:sockets';
 
 const CONFIG = {
-	TOKEN: "123456",
+	TOKEN: "",
 	CF_FALLBACK_IPS: [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ=="), "84.235.245.18:34501"],
 };
 
@@ -264,7 +264,15 @@ export default {
 		const upgrade = request.headers.get("Upgrade");
 
 		if (!upgrade || upgrade.toLowerCase() !== "websocket") {
-			return new Response(pathname === '/' ? "hello world!" : "Not found!", { status: 200 });
+			if (pathname === '/ping') {
+				return new Response(JSON.stringify({ status: 'ok' }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' },
+				});
+			}
+			return pathname === '/'
+				? new Response('Hello World!', { status: 200 })
+				: new Response('Not Found', { status: 404 });
 		}
 
 		let token = env.TOKEN || CONFIG.TOKEN;
@@ -283,7 +291,7 @@ export default {
 
 		new WebSocketSession(server, pathFallback, env);
 
-		// 回显客户端请求的子协议(=token):兼容日期 2026-11-24 的 workerd 强制校验
+		// 回显客户端请求的子协议(=token):兼容日期 2026-12-01 的 workerd 强制校验
 		// 101 响应必须选定子协议,缺失会导致握手失败 "Server sent no subprotocol"
 		const responseInit = { status: 101, webSocket: client };
 		const clientProto = (request.headers.get('Sec-WebSocket-Protocol') || '').split(',')[0].trim();

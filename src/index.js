@@ -2,8 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import { connect } from 'cloudflare:sockets';
 
 const CONFIG = {
-	TOKEN: "123456",
-	CF_FALLBACK_IPS: [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ=="), "84.235.245.18:34501"],
+	TOKEN: "",
+	CF_FALLBACK_IPS: [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ==")],
 };
 
 // 新兼容日期（>=2026-03-17）下 WebSocket 二进制帧默认以 Blob 投递，
@@ -267,6 +267,7 @@ export class EchServerDo extends DurableObject {
 		const upgrade = request.headers.get("Upgrade");
 
 		if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+			if (pathname === '/ping') return new Response('Durable Object', { status: 200 });
 			return new Response(pathname === '/' ? "hello world!" : "404 Not found!", { status: 200 });
 		}
 
@@ -284,7 +285,7 @@ export class EchServerDo extends DurableObject {
 
 		new WebSocketSession(server, pathFallback, this.env);
 
-		// 回显客户端请求的子协议(=token):兼容日期 2026-11-24 的 workerd 强制校验
+		// 回显客户端请求的子协议(=token):兼容日期 2026-12-01 的 workerd 强制校验
 		// 101 响应必须选定子协议,缺失会导致握手失败 "Server sent no subprotocol"
 		const responseInit = { status: 101, webSocket: client };
 		if (this.token) responseInit.headers = { "Sec-WebSocket-Protocol": this.token };
@@ -297,17 +298,16 @@ export default {
 		const pathname = new URL(request.url).pathname;
 		const upgrade = request.headers.get("Upgrade");
 		if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+			if (pathname === '/ping') return new Response('Durable Object', { status: 200 });
 			return new Response(pathname === '/' ? "hello world!" : "404 Not found!", { status: 200 });
 		}
 		try {
-			const firstSegment = pathname.split("/").filter(Boolean)[0] ?? CONFIG.TOKEN;
-			const id = env.ECH_SERVER_DO.idFromName(firstSegment || "default");
+			const id = env.ECH_SERVER_DO.idFromName("ECH_SERVER_DO");
 			/**
 			 * https://developers.cloudflare.com/durable-objects/reference/data-location/#supported-locations-1
-			 * 部署到指定区域，部署后，难更改
 			 * 热门地区：wnam 北美西部, enam 北美东部，apac-ne 亚太东北部，apac-se 亚太东南部，apac 亚太地区
 			 */
-			const stub = env.ECH_SERVER_DO.get(id, { locationHint: "apac-ne" });
+			const stub = env.ECH_SERVER_DO.get(id, { locationHint: "wnam" });
 			return await stub.fetch(request);
 		} catch (err) {
 			return new Response("Durable Object error: " + (err?.message || err), { status: 500 });
