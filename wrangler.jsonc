@@ -1,13 +1,13 @@
 {
 	"$schema": "node_modules/wrangler/config-schema.json",
-	"name": "ech-worker",
+	"name": "my-echwks",
 	"main": "_worker.js",
-	"compatibility_date": "2026-11-24",
+	"compatibility_date": "2026-12-01",
 	"observability": {
 		"enabled": false
 	},
 	"vars": {
-		"TOKEN": "c32a1902-227b-45c2-a3e5-5bcbfc30349c",
-		"FALLBACK_IPS": "bpb.yousef.isegaro.com,ProxyIP.CMLiussss.net,172.71.218.190,43.132.244.52:21415"
+		"TOKEN": "socket.3.a05027938559",
+		"FALLBACK_IPS": "bpb.yousef.isegaro.com,ProxyIP.CMLiussss.net,172.71.218.190,100.21.232.129:9997"
 	}
 }
