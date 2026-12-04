@@ -524,7 +524,7 @@ func (t *tunneledDoh) dialTunnelTLS(ctx context.Context, network, addr string) (
 	}
 	_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
-	if err := ws.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf("CONNECT:%s:%s|", t.host, t.port))); err != nil {
+	if err := ws.WriteMessage(websocket.TextMessage, fmt.Appendf(nil, "CONNECT:%s:%s|", t.host, t.port)); err != nil {
 		ws.Close()
 		return nil, err
 	}
