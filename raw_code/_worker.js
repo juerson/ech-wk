@@ -1,7 +1,7 @@
 import { connect } from 'cloudflare:sockets';
 
 let defaultToken = '';
-let CF_FALLBACK_IPS = [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0")];// cm维护
+let CF_FALLBACK_IPS = [atob("UHJveHlJUC5DTUxpdXNzc3MubmV0"), atob("YnBiLnlvdXNlZi5pc2VnYXJvLmNvbQ==")];
 const ENCODER = new TextEncoder();
 const NETWORKERRORS = ["cloudflare", atob("cHJveHkgcmVxdWVzdA=="), "cannot connect"];
 
@@ -28,7 +28,14 @@ export default {
 
 			const upgradeHeader = request.headers.get('Upgrade');
 			if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
-				return new URL(request.url).pathname === '/'
+				const pathname = new URL(request.url).pathname;
+				if (pathname === '/ping') {
+					return new Response(JSON.stringify({ status: 'ok' }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' },
+					});
+				}
+				return pathname === '/'
 					? new Response('Hello World!', { status: 200 })
 					: new Response('404 Not Found', { status: 404 });
 			}
